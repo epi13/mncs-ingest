@@ -1,0 +1,282 @@
+mncs 0.19;
+
+// mncs.ingest.streaming.v1 — real chunk-boundary-independent streaming drivers
+// over `mncs.flow.lines`, `mncs.flow.fields`, `mncs.flow.frames`, and
+// `mncs.flow.nest` + `mncs.flow.manifest`.
+//
+// Proves that arbitrary chunk sizes (1-byte, 3-byte, 7-byte, irregular, full)
+// converge to identical record counts, field counts, frame counts, and stream
+// digests, while enforcing explicit capacity limits without silent truncation.
+module mncs.ingest.streaming.v1;
+
+use mncs.std.fnv1a.v1 as fnv;
+use mncs.flow.lines as lines;
+use mncs.flow.fields as fields;
+use mncs.flow.frames as frames;
+use mncs.flow.nest as nest;
+use mncs.flow.manifest as manifest;
+
+record CsvStreamResult {
+    ok: bool,
+    // 0=ok, 1=malformed_line, 2=overlong_line, 3=malformed_field, 4=overlong_field
+    error_code: u64,
+    line_count: u64,
+    field_count: u64,
+    digest: u64
+}
+
+record FrameStreamResult {
+    ok: bool,
+    // 0=ok, 3=malformed, 4=bad_checksum, 5=truncated, 6=version, 7=tag
+    error_code: u64,
+    frame_count: u64,
+    total_payload_bytes: u64,
+    digest: u64
+}
+
+record ManifestStreamResult {
+    ok: bool,
+    error_code: u64,
+    pair_count: u64,
+    max_depth: u64
+}
+
+fn slice_chunk_256(data: [byte; up_to 1024], off: u64, len: u64) -> (result: [byte; up_to 256]) {
+    if len == 0 || off >= data.len {
+        return [];
+    }
+    let avail: u64 = data.len -% off;
+    let take: u64 = select(len <= avail, len, avail);
+    let lim: u64 = select(take <= 256, take, 256);
+    let z: [byte; 256] = [0; 256];
+    let buf: [byte; 256] = copy_span(z, 0, data, off, lim);
+    return buf[0..lim];
+}
+
+// Parse all fields in one CSV-lite line via `mncs.flow.fields::field_at`.
+record LineFieldsState {
+    pos: u64,
+    done: bool,
+    ok: bool,
+    err: u64,
+    fields_seen: u64,
+    digest: u64
+}
+
+fn parse_csv_line_fields(line: [byte; 256], line_len: u64, seed_digest: u64) -> (result: LineFieldsState) {
+    let init: LineFieldsState = LineFieldsState {
+        pos: 0, done: line_len == 0, ok: true, err: 0, fields_seen: 0, digest: seed_digest
+    };
+    iterate step up_to 32 carrying st: LineFieldsState = init {
+        let active: bool = !st.done && st.ok;
+        let fo: fields.FieldOut = select(
+            active,
+            fields.field_at(line, line_len, st.pos),
+            fields.FieldOut { status: 1, value: [0; 64], value_len: 0, next_start: 0, has_more: false }
+        );
+        let got_field: bool = active && fo.status == 0;
+        let is_end: bool = active && fo.status == 1;
+        let is_bad: bool = active && fo.status == 2;
+        let is_long: bool = active && fo.status == 3;
+        let d1: u64 = select(
+            got_field,
+            fnv.fold<64>(fnv.step(st.digest, 31), fo.value[0..fo.value_len], fo.value_len),
+            st.digest
+        );
+        next st = LineFieldsState {
+            pos: select(got_field, fo.next_start, st.pos),
+            done: st.done || is_end || (got_field && !fo.has_more),
+            ok: st.ok && !is_bad && !is_long,
+            err: select(is_bad, 3, select(is_long, 4, st.err)),
+            fields_seen: st.fields_seen +% select(got_field, 1, 0),
+            digest: d1
+        };
+    }
+    return st;
+}
+
+record CsvDriverState {
+    offset: u64,
+    carry: [byte; 256],
+    carry_len: u64,
+    done: bool,
+    ok: bool,
+    err: u64,
+    lines_seen: u64,
+    fields_seen: u64,
+    digest: u64
+}
+
+// Stream `data` through `mncs.flow.lines::next_line` + `mncs.flow.fields::field_at`
+// using arbitrary `chunk_size` (1..256).
+fn stream_csv_chunked(data: [byte; up_to 1024], chunk_size: u64) -> (result: CsvStreamResult) {
+    let cs: u64 = select(chunk_size == 0, 1, select(chunk_size > 256, 256, chunk_size));
+    let init: CsvDriverState = CsvDriverState {
+        offset: 0, carry: [0; 256], carry_len: 0,
+        done: false, ok: true, err: 0,
+        lines_seen: 0, fields_seen: 0, digest: fnv.offset_basis()
+    };
+    iterate step up_to 512 carrying st: CsvDriverState = init {
+        let active: bool = !st.done && st.ok;
+        let rem: u64 = select(st.offset < data.len, data.len -% st.offset, 0);
+        let take: u64 = select(rem > cs, cs, rem);
+        let is_eof: bool = st.offset +% take >= data.len;
+        let chunk: [byte; up_to 256] = select(active, slice_chunk_256(data, st.offset, take), []);
+        let lo: lines.LineOut = select(
+            active,
+            lines.next_line(st.carry, st.carry_len, chunk, chunk.len, is_eof),
+            lines.LineOut { status: 2, line: [0; 256], line_len: 0, carry: [0; 256], carry_len: 0, consumed: 0 }
+        );
+        let got_line: bool = active && lo.status == 0;
+        let is_complete: bool = active && lo.status == 2;
+        let is_bad: bool = active && lo.status == 3;
+        let is_long: bool = active && lo.status == 4;
+
+        let lf: LineFieldsState = select(
+            got_line,
+            parse_csv_line_fields(lo.line, lo.line_len, fnv.step(st.digest, 10)),
+            LineFieldsState { pos: 0, done: true, ok: true, err: 0, fields_seen: 0, digest: st.digest }
+        );
+
+        next st = CsvDriverState {
+            offset: select(active, st.offset +% lo.consumed, st.offset),
+            carry: select(active, lo.carry, st.carry),
+            carry_len: select(active, lo.carry_len, st.carry_len),
+            done: st.done || is_complete,
+            ok: st.ok && !is_bad && !is_long && lf.ok,
+            err: select(is_bad, 1, select(is_long, 2, select(!lf.ok, lf.err, st.err))),
+            lines_seen: st.lines_seen +% select(got_line, 1, 0),
+            fields_seen: st.fields_seen +% select(got_line, lf.fields_seen, 0),
+            digest: select(got_line, lf.digest, st.digest)
+        };
+    }
+    return CsvStreamResult {
+        ok: st.ok && st.done,
+        error_code: st.err,
+        line_count: st.lines_seen,
+        field_count: st.fields_seen,
+        digest: st.digest
+    };
+}
+
+// --- Chunked Binary Frame Streamer ---
+
+record FrameDriverState {
+    offset: u64,
+    carry: [byte; 136],
+    carry_len: u64,
+    done: bool,
+    ok: bool,
+    err: u64,
+    frames_seen: u64,
+    payload_bytes: u64,
+    digest: u64
+}
+
+fn stream_frames_chunked(data: [byte; up_to 1024], chunk_size: u64) -> (result: FrameStreamResult) {
+    let cs: u64 = select(chunk_size == 0, 1, select(chunk_size > 256, 256, chunk_size));
+    let init: FrameDriverState = FrameDriverState {
+        offset: 0, carry: [0; 136], carry_len: 0,
+        done: false, ok: true, err: 0,
+        frames_seen: 0, payload_bytes: 0, digest: fnv.offset_basis()
+    };
+    iterate step up_to 512 carrying st: FrameDriverState = init {
+        let active: bool = !st.done && st.ok;
+        let rem: u64 = select(st.offset < data.len, data.len -% st.offset, 0);
+        let take: u64 = select(rem > cs, cs, rem);
+        let is_eof: bool = st.offset +% take >= data.len;
+        let chunk: [byte; up_to 256] = select(active, slice_chunk_256(data, st.offset, take), []);
+        let fo: frames.FrameOut = select(
+            active,
+            frames.decode_frame(st.carry, st.carry_len, chunk, chunk.len, is_eof),
+            frames.FrameOut {
+                status: 2, version: 0, kind: 0, payload: [0; 128], payload_len: 0,
+                frame_len: 0, carry: [0; 136], carry_len: 0, consumed: 0
+            }
+        );
+        let got_frame: bool = active && fo.status == 0;
+        let is_complete: bool = active && fo.status == 2;
+        let is_err: bool = active && fo.status >= 3;
+        let d_pl: u64 = select(
+            got_frame,
+            fnv.fold<128>(fnv.step(st.digest, (fo.kind & 255) as byte), fo.payload[0..fo.payload_len], fo.payload_len),
+            st.digest
+        );
+        next st = FrameDriverState {
+            offset: select(active, st.offset +% fo.consumed, st.offset),
+            carry: select(active, fo.carry, st.carry),
+            carry_len: select(active, fo.carry_len, st.carry_len),
+            done: st.done || is_complete,
+            ok: st.ok && !is_err,
+            err: select(is_err, fo.status as u64, st.err),
+            frames_seen: st.frames_seen +% select(got_frame, 1, 0),
+            payload_bytes: st.payload_bytes +% select(got_frame, fo.payload_len, 0),
+            digest: d_pl
+        };
+    }
+    return FrameStreamResult {
+        ok: st.ok && st.done,
+        error_code: st.err,
+        frame_count: st.frames_seen,
+        total_payload_bytes: st.payload_bytes,
+        digest: st.digest
+    };
+}
+
+// --- Chunked JSON Manifest Streamer ---
+
+record NestDriverState {
+    offset: u64,
+    ns: nest.NestState,
+    done: bool,
+    ok: bool,
+    err: u64
+}
+
+fn stream_manifest_chunked(data: [byte; up_to 1024], chunk_size: u64) -> (result: ManifestStreamResult) {
+    if data.len == 0 || data.len > 512 {
+        return ManifestStreamResult { ok: false, error_code: 2, pair_count: 0, max_depth: 0 };
+    }
+    let cs: u64 = select(chunk_size == 0, 1, select(chunk_size > 256, 256, chunk_size));
+    let init_ns: nest.NestState = nest.NestState {
+        depth: 0, stack: [0; 4], expect: 0,
+        in_string: false, esc: false, max_depth: 0,
+        seen_value: false, in_literal: false, after_comma: false
+    };
+    let init: NestDriverState = NestDriverState {
+        offset: 0, ns: init_ns, done: false, ok: true, err: 0
+    };
+    iterate step up_to 256 carrying st: NestDriverState = init {
+        let active: bool = !st.done && st.ok;
+        let rem: u64 = select(st.offset < data.len, data.len -% st.offset, 0);
+        let take: u64 = select(rem > cs, cs, rem);
+        let is_eof: bool = st.offset +% take >= data.len;
+        let chunk: [byte; up_to 256] = select(active, slice_chunk_256(data, st.offset, take), []);
+        let so: nest.ScanOut = select(
+            active,
+            nest.scan_chunk(st.ns, chunk, chunk.len, st.offset, is_eof),
+            nest.ScanOut { status: 1, state: st.ns, position: 0, consumed: 0 }
+        );
+        let is_done: bool = active && so.status == 1;
+        let is_err: bool = active && so.status >= 2;
+        next st = NestDriverState {
+            offset: select(active, st.offset +% take, st.offset),
+            ns: select(active, so.state, st.ns),
+            done: st.done || is_done,
+            ok: st.ok && !is_err,
+            err: select(is_err, so.status as u64, st.err)
+        };
+    }
+    if !st.ok || !st.done {
+        return ManifestStreamResult { ok: false, error_code: select(st.err == 0, 2, st.err), pair_count: 0, max_depth: st.ns.max_depth };
+    }
+    let z512: [byte; 512] = [0; 512];
+    let doc: [byte; 512] = copy_span(z512, 0, data, 0, data.len);
+    let pcnt: i64 = manifest.pair_count(doc, data.len);
+    if pcnt < 0 {
+        return ManifestStreamResult { ok: false, error_code: 3, pair_count: 0, max_depth: st.ns.max_depth };
+    }
+    return ManifestStreamResult {
+        ok: true, error_code: 0, pair_count: pcnt as u64, max_depth: st.ns.max_depth
+    };
+}

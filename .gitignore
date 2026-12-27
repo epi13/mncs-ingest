@@ -1,1 +1,4 @@
 /target/
+
+# Transient native-application cache
+apps/.mncs/cache/

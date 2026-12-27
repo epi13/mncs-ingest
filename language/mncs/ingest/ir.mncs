@@ -1,0 +1,256 @@
+mncs 0.19;
+
+// mncs.ingest.ir.v1 — complete modality-neutral semantic IR, canonical
+// serialization (`mncs-ingest/fragment-v1`), SHA-256 semantic & source
+// identities, and strict separation between semantic and provenance equality.
+module mncs.ingest.ir.v1;
+
+use mncs.std.sha256.v1 as sha256;
+use mncs.std.hex.v1 as hex;
+use mncs.std.byte_writer.v1 as bw;
+use mncs.ingest.frame as frame;
+use mncs.ingest.handoff as handoff;
+
+// AdapterKind: 1 = Text, 2 = Structured, 3 = Native
+// Confidence:  1 = Direct, 2 = Parsed, 3 = Uncertain
+// AtomKind:    1 = Event, 2 = Entity, 3 = Object, 4 = Quantity, 5 = Unknown
+
+record Span {
+    role_code: u64, // 1=event, 2=source, 3=target, 4=object, 5=quantity
+    start: u64,
+    length: u64
+}
+
+record CanonicalFacts {
+    event_code: i64,
+    source_len: u64,
+    source: [byte; 64],
+    target_len: u64,
+    target: [byte; 64],
+    object_code: i64,
+    object_was_unknown: bool,
+    object_len: u64,
+    object_spelling: [byte; 64],
+    quantity_present: bool,
+    quantity: i64
+}
+
+record Provenance {
+    adapter_kind: u64,
+    confidence: u64,
+    source_identity: [byte; 32],
+    span_count: u64,
+    spans: [Span; 5]
+}
+
+record Fragment {
+    valid: bool,
+    // 0=ok, 1=empty, 2=unsupported_verb, 3=missing_field, 4=malformed_quantity,
+    // 5=bad_shape, 6=malformed_json, 7=validation_failed, 8=overlong
+    error_code: u64,
+    facts: CanonicalFacts,
+    provenance: Provenance,
+    canonical_len: u64,
+    canonical_bytes: [byte; 512],
+    semantic_identity: [byte; 32]
+}
+
+fn empty_span() -> (result: Span) {
+    return Span { role_code: 0, start: 0, length: 0 };
+}
+
+fn empty_facts() -> (result: CanonicalFacts) {
+    return CanonicalFacts {
+        event_code: 0,
+        source_len: 0, source: [0; 64],
+        target_len: 0, target: [0; 64],
+        object_code: 0, object_was_unknown: false,
+        object_len: 0, object_spelling: [0; 64],
+        quantity_present: false, quantity: 0
+    };
+}
+
+fn empty_provenance() -> (result: Provenance) {
+    return Provenance {
+        adapter_kind: 0, confidence: 0,
+        source_identity: [0; 32],
+        span_count: 0, spans: [empty_span(); 5]
+    };
+}
+
+fn fail_fragment(code: u64, adapter_kind: u64, source_id: [byte; 32]) -> (result: Fragment) {
+    return Fragment {
+        valid: false,
+        error_code: code,
+        facts: empty_facts(),
+        provenance: Provenance {
+            adapter_kind: adapter_kind,
+            confidence: 3,
+            source_identity: source_id,
+            span_count: 0,
+            spans: [empty_span(); 5]
+        },
+        canonical_len: 0,
+        canonical_bytes: [0; 512],
+        semantic_identity: [0; 32]
+    };
+}
+
+fn put_lit(w: bw.ByteWriter, s: [byte; up_to 64]) -> (result: bw.ByteWriter) {
+    iterate i over s carrying out: bw.ByteWriter = w {
+        next out = bw.put(out, s[i]);
+    }
+    return out;
+}
+
+fn put_fixed64_prefix(w: bw.ByteWriter, buf: [byte; 64], len: u64) -> (result: bw.ByteWriter) {
+    let lim: u64 = select(len <= 64, len, 64);
+    iterate i up_to 64 carrying out: bw.ByteWriter = w {
+        let live: bool = i < lim;
+        next out = select(live, bw.put(out, buf[i]), out);
+    }
+    return out;
+}
+
+fn put_canonical_object_label(w: bw.ByteWriter, facts: CanonicalFacts) -> (result: bw.ByteWriter) {
+    if !facts.object_was_unknown && facts.object_code == 1 {
+        // "apple"
+        return put_lit(w, [97, 112, 112, 108, 101]);
+    }
+    if !facts.object_was_unknown && facts.object_code == 2 {
+        // "orange"
+        return put_lit(w, [111, 114, 97, 110, 103, 101]);
+    }
+    return put_fixed64_prefix(w, facts.object_spelling, facts.object_len);
+}
+
+// Serialize CanonicalFacts into the exact byte-for-byte `mncs-ingest/fragment-v1`
+// canonical text representation (matching `examples/transfer/canonical.txt`).
+fn serialize_canonical(facts: CanonicalFacts) -> (result: [byte; up_to 1024]) {
+    // "mncs-ingest/fragment-v1\nfrag:v1\natom Event transfer -\natom Entity "
+    let w0: bw.ByteWriter = put_lit(bw.open(), [
+        109, 110, 99, 115, 45, 105, 110, 103, 101, 115, 116, 47,
+        102, 114, 97, 103, 109, 101, 110, 116, 45, 118, 49, 10,
+        102, 114, 97, 103, 58, 118, 49, 10,
+        97, 116, 111, 109, 32, 69, 118, 101, 110, 116, 32,
+        116, 114, 97, 110, 115, 102, 101, 114, 32, 45, 10
+    ]);
+    let w1: bw.ByteWriter = put_lit(w0, [97, 116, 111, 109, 32, 69, 110, 116, 105, 116, 121, 32]);
+    let w2: bw.ByteWriter = put_fixed64_prefix(w1, facts.source, facts.source_len);
+    let w3: bw.ByteWriter = put_lit(w2, [32, 45, 10, 97, 116, 111, 109, 32, 69, 110, 116, 105, 116, 121, 32]);
+    let w4: bw.ByteWriter = put_fixed64_prefix(w3, facts.target, facts.target_len);
+    let w5: bw.ByteWriter = select(
+        facts.object_was_unknown,
+        // " -\natom Unknown "
+        put_lit(w4, [32, 45, 10, 97, 116, 111, 109, 32, 85, 110, 107, 110, 111, 119, 110, 32]),
+        // " -\natom Object "
+        put_lit(w4, [32, 45, 10, 97, 116, 111, 109, 32, 79, 98, 106, 101, 99, 116, 32])
+    );
+    let w6: bw.ByteWriter = put_canonical_object_label(w5, facts);
+    let w7: bw.ByteWriter = put_lit(w6, [32, 45, 10]);
+
+    // Optional quantity atom: "atom Quantity <q> <q>\n"
+    let wq0: bw.ByteWriter = put_lit(w7, [97, 116, 111, 109, 32, 81, 117, 97, 110, 116, 105, 116, 121, 32]);
+    let wq1: bw.ByteWriter = bw.put_i64(wq0, facts.quantity);
+    let wq2: bw.ByteWriter = bw.put(wq1, 32);
+    let wq3: bw.ByteWriter = bw.put_i64(wq2, facts.quantity);
+    let wq4: bw.ByteWriter = bw.put(wq3, 10);
+    let w8: bw.ByteWriter = select(facts.quantity_present, wq4, w7);
+
+    // Relations:
+    // "rel source 0 1\nrel target 0 2\nrel object 0 3\n"
+    let w9: bw.ByteWriter = put_lit(w8, [
+        114, 101, 108, 32, 115, 111, 117, 114, 99, 101, 32, 48, 32, 49, 10,
+        114, 101, 108, 32, 116, 97, 114, 103, 101, 116, 32, 48, 32, 50, 10,
+        114, 101, 108, 32, 111, 98, 106, 101, 99, 116, 32, 48, 32, 51, 10
+    ]);
+    // Optional "rel quantity 0 4\n"
+    let wrq: bw.ByteWriter = put_lit(w9, [114, 101, 108, 32, 113, 117, 97, 110, 116, 105, 116, 121, 32, 48, 32, 52, 10]);
+    let w10: bw.ByteWriter = select(facts.quantity_present, wrq, w9);
+    return bw.finish(w10);
+}
+
+fn copy_to_512(view: [byte; up_to 1024]) -> (result: [byte; 512]) {
+    let lim: u64 = select(view.len <= 512, view.len, 512);
+    if lim == 0 {
+        return [0; 512];
+    }
+    let z: [byte; 512] = [0; 512];
+    return copy_span(z, 0, view, 0, lim);
+}
+
+fn assemble_fragment(
+    adapter_kind: u64,
+    raw: [byte; up_to 1024],
+    facts: CanonicalFacts,
+    spans: [Span; 5],
+    span_count: u64
+) -> (result: Fragment) {
+    let src_id: [byte; 32] = sha256.digest_standard(raw);
+    let canon: [byte; up_to 1024] = serialize_canonical(facts);
+    let sem_id: [byte; 32] = sha256.digest_standard(canon);
+    // Confidence: Direct (1) for Native with known object, Parsed (2) for Text/Structured
+    // with known object, Uncertain (3) when object is unknown or quantity absent.
+    let is_uncertain: bool = facts.object_was_unknown || !facts.quantity_present;
+    let conf: u64 = select(is_uncertain, 3, select(adapter_kind == 3, 1, 2));
+    return Fragment {
+        valid: true,
+        error_code: 0,
+        facts: facts,
+        provenance: Provenance {
+            adapter_kind: adapter_kind,
+            confidence: conf,
+            source_identity: src_id,
+            span_count: span_count,
+            spans: spans
+        },
+        canonical_len: select(canon.len <= 512, canon.len, 512),
+        canonical_bytes: copy_to_512(canon),
+        semantic_identity: sem_id
+    };
+}
+
+// Semantic equality executes through canonical `mncs.ingest.frame` (codes + spellings),
+// strictly independent of source identity, adapter kind, or provenance spans.
+fn semantically_equal(a: Fragment, b: Fragment) -> (result: bool) {
+    if !a.valid || !b.valid {
+        return false;
+    }
+    let codes_ok: i64 = frame.codes_equal(
+        a.facts.event_code, a.facts.object_code, a.facts.quantity_present, a.facts.quantity,
+        b.facts.event_code, b.facts.object_code, b.facts.quantity_present, b.facts.quantity
+    );
+    if codes_ok != 1 {
+        return false;
+    }
+    let src_ok: i64 = frame.spell_equal(
+        a.facts.source[0..a.facts.source_len], a.facts.source_len,
+        b.facts.source[0..b.facts.source_len], b.facts.source_len
+    );
+    let tgt_ok: i64 = frame.spell_equal(
+        a.facts.target[0..a.facts.target_len], a.facts.target_len,
+        b.facts.target[0..b.facts.target_len], b.facts.target_len
+    );
+    if src_ok != 1 || tgt_ok != 1 {
+        return false;
+    }
+    if a.facts.object_was_unknown || b.facts.object_was_unknown {
+        let obj_ok: i64 = frame.spell_equal(
+            a.facts.object_spelling[0..a.facts.object_len], a.facts.object_len,
+            b.facts.object_spelling[0..b.facts.object_len], b.facts.object_len
+        );
+        return obj_ok == 1;
+    }
+    return true;
+}
+
+// Provenance equality checks adapter kind, confidence, and source signal identity.
+fn provenance_equal(a: Fragment, b: Fragment) -> (result: bool) {
+    if a.provenance.adapter_kind != b.provenance.adapter_kind {
+        return false;
+    }
+    if a.provenance.confidence != b.provenance.confidence {
+        return false;
+    }
+    return a.provenance.source_identity == b.provenance.source_identity;
+}

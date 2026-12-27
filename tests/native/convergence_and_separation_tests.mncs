@@ -1,0 +1,69 @@
+mncs 0.19;
+
+module mncs.ingest.tests.convergence_and_separation;
+
+use mncs.test.assertions;
+use mncs.test.suite;
+use mncs.ingest.ir.v1 as ir;
+use mncs.ingest.adapters.v1 as ad;
+
+test cross_representation_convergence_and_direction_separation() -> (result: TestResult) {
+    // 1. Unseen entities ("Alice", "Bob", 7 oranges) across all 4 representations:
+    // Active: "Alice gave Bob 7 oranges."
+    let t_act: ir.Fragment = ad.ingest_text([
+        65, 108, 105, 99, 101, 32, 103, 97, 118, 101, 32, 66, 111, 98, 32, 55, 32,
+        111, 114, 97, 110, 103, 101, 115, 46
+    ]);
+    // Passive: "Bob received seven oranges from Alice."
+    let t_pas: ir.Fragment = ad.ingest_text([
+        66, 111, 98, 32, 114, 101, 99, 101, 105, 118, 101, 100, 32,
+        115, 101, 118, 101, 110, 32, 111, 114, 97, 110, 103, 101, 115, 32,
+        102, 114, 111, 109, 32, 65, 108, 105, 99, 101, 46
+    ]);
+    // Structured JSON: {"event":"transfer","from":"Alice","to":"Bob","object":"orange","quantity":7}
+    let j_str: ir.Fragment = ad.ingest_structured([
+        123, 34, 101, 118, 101, 110, 116, 34, 58, 34, 116, 114, 97, 110, 115, 102, 101, 114, 34, 44,
+        34, 102, 114, 111, 109, 34, 58, 34, 65, 108, 105, 99, 101, 34, 44,
+        34, 116, 111, 34, 58, 34, 66, 111, 98, 34, 44,
+        34, 111, 98, 106, 101, 99, 116, 34, 58, 34, 111, 114, 97, 110, 103, 101, 34, 44,
+        34, 113, 117, 97, 110, 116, 105, 116, 121, 34, 58, 55, 125
+    ]);
+    // Native JSON: {"event_code":1,"source":"Alice","target":"Bob","object_code":2,"quantity":7}
+    let j_nat: ir.Fragment = ad.ingest_native([
+        123, 34, 101, 118, 101, 110, 116, 95, 99, 111, 100, 101, 34, 58, 49, 44,
+        34, 115, 111, 117, 114, 99, 101, 34, 58, 34, 65, 108, 105, 99, 101, 34, 44,
+        34, 116, 97, 114, 103, 101, 116, 34, 58, 34, 66, 111, 98, 34, 44,
+        34, 111, 98, 106, 101, 99, 116, 95, 99, 111, 100, 101, 34, 58, 50, 44,
+        34, 113, 117, 97, 110, 116, 105, 116, 121, 34, 58, 55, 125
+    ]);
+
+    // Reversed direction: "Bob gave Alice 7 oranges."
+    let t_rev: ir.Fragment = ad.ingest_text([
+        66, 111, 98, 32, 103, 97, 118, 101, 32, 65, 108, 105, 99, 101, 32, 55, 32,
+        111, 114, 97, 110, 103, 101, 115, 46
+    ]);
+    // Different quantity: "Alice gave Bob 8 oranges."
+    let t_qty: ir.Fragment = ad.ingest_text([
+        65, 108, 105, 99, 101, 32, 103, 97, 118, 101, 32, 66, 111, 98, 32, 56, 32,
+        111, 114, 97, 110, 103, 101, 115, 46
+    ]);
+
+    return from_assertion(equals_bool(
+        true,
+        t_act.valid && t_pas.valid && j_str.valid && j_nat.valid && t_rev.valid && t_qty.valid
+            && ir.semantically_equal(t_act, t_pas)
+            && ir.semantically_equal(t_act, j_str)
+            && ir.semantically_equal(t_act, j_nat)
+            && t_act.semantic_identity == t_pas.semantic_identity
+            && t_act.semantic_identity == j_str.semantic_identity
+            && t_act.semantic_identity == j_nat.semantic_identity
+            && !ir.provenance_equal(t_act, t_pas)
+            && !ir.provenance_equal(t_act, j_str)
+            && !ir.provenance_equal(j_str, j_nat)
+            && !ir.semantically_equal(t_act, t_rev)
+            && !ir.semantically_equal(t_act, t_qty)
+            && t_act.semantic_identity != t_rev.semantic_identity
+            && t_act.semantic_identity != t_qty.semantic_identity,
+        80101
+    ));
+}

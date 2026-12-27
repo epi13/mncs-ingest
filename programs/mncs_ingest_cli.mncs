@@ -1,0 +1,285 @@
+mncs 0.19;
+
+// Real operational Gen-10 native MNCS Ingest CLI (`mncs-gen10 run-app`).
+//
+// Reads actual externally supplied files from `--grant-fs fs_root=<dir>`
+// and executes real MNCS ingestion, canonicalization, streaming, comparison,
+// and typed consumer handoff:
+// - `text <file>`                       : bounded active/passive text adapter
+// - `structured <file>`                 : structured JSON event adapter
+// - `native <file>`                     : native MNCS-coded JSON adapter
+// - `csv <file>`                        : chunked CSV-lite streaming (7B chunks)
+// - `frames <file>`                     : chunked binary frame streaming (5B chunks)
+// - `manifest <file>`                   : chunked JSON manifest streaming (11B chunks)
+// - `handoff <mode> <file> <accept|reject>` : typed 164B consumer delivery
+// - `compare <mA> <fA> <mB> <fB>`       : semantic vs provenance equality check
+module mncs.ingest.cli.v1;
+
+use mncs.std.application.v1 as app;
+use mncs.std.byte_writer.v1 as bw;
+use mncs.std.hex.v1 as hex;
+use mncs.platform.fs_durable.v1 as fsd;
+use mncs.ingest.ir.v1 as ir;
+use mncs.ingest.adapters.v1 as ad;
+use mncs.ingest.consumer.v1 as cons;
+use mncs.ingest.streaming.v1 as strm;
+
+fn exact_arg(arg: [byte; up_to 1024], lit: [byte; up_to 32]) -> (result: bool) {
+    if arg.len != lit.len {
+        return false;
+    }
+    iterate i over lit carrying same: bool = true {
+        next same = same && arg[i] == lit[i];
+    }
+    return same;
+}
+
+fn get_arg(ctx: app.ApplicationContext, idx: u64) -> (result: [byte; up_to 1024]) {
+    if idx >= ctx.argv_count {
+        return [];
+    }
+    return ctx.argv[idx];
+}
+
+fn arg_to_name64(arg: [byte; up_to 1024]) -> (result: [byte; up_to 64]) {
+    if arg.len == 0 || arg.len > 64 {
+        return [];
+    }
+    let z: [byte; 64] = [0; 64];
+    let buf: [byte; 64] = copy_span(z, 0, arg, 0, arg.len);
+    return buf[0..arg.len];
+}
+
+fn read_chunk_safe(live: bool, idx: u64, off: u64, len: u64) -> (result: [byte; up_to 64])
+    capability fs_root
+    effect fs_read authorized_by fs_root
+{
+    if !live || len == 0 {
+        return [];
+    }
+    return fs_read_bytes_at(idx, off, len);
+}
+
+// Read a granted regular file (up to 1024 bytes) in 64-byte paged chunks.
+record FileReadResult {
+    ok: bool,
+    data: [byte; up_to 1024]
+}
+
+fn read_granted_file(name: [byte; up_to 64]) -> (result: FileReadResult)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+    effect fs_read authorized_by fs_root
+{
+    if name.len == 0 {
+        return FileReadResult { ok: false, data: [] };
+    }
+    let idx: u64 = fsd.fs_find_entry(name);
+    if idx >= 1024 {
+        return FileReadResult { ok: false, data: [] };
+    }
+    if fs_entry_kind_at(idx) != 0 {
+        return FileReadResult { ok: false, data: [] };
+    }
+    let sz: u64 = fs_entry_size_at(idx);
+    if sz > 1024 {
+        return FileReadResult { ok: false, data: [] };
+    }
+    iterate c up_to 16 carrying w: bw.ByteWriter = bw.open() {
+        let off: u64 = c *% 64;
+        let live: bool = off < sz;
+        let rem: u64 = select(live, sz -% off, 0);
+        let take: u64 = select(rem > 64, 64, rem);
+        let chunk: [byte; up_to 64] = read_chunk_safe(live, idx, off, take);
+        next w = select(live, bw.append(w, chunk), w);
+    }
+    return FileReadResult { ok: w.ok, data: bw.finish(w) };
+}
+
+fn put_v(w: bw.ByteWriter, s: [byte; up_to 64]) -> (result: bw.ByteWriter) {
+    iterate i over s carrying out: bw.ByteWriter = w {
+        next out = bw.put(out, s[i]);
+    }
+    return out;
+}
+
+fn put_hex32(w: bw.ByteWriter, d: [byte; 32]) -> (result: bw.ByteWriter) {
+    let h64: [byte; 64] = hex.encode_digest_64(d);
+    return put_v(w, h64[0..64]);
+}
+
+fn run_adapter_by_name(mode: [byte; up_to 1024], data: [byte; up_to 1024]) -> (result: ir.Fragment) {
+    if exact_arg(mode, [116, 101, 120, 116]) { // "text"
+        return ad.ingest_text(data);
+    }
+    if exact_arg(mode, [115, 116, 114, 117, 99, 116, 117, 114, 101, 100]) { // "structured"
+        return ad.ingest_structured(data);
+    }
+    if exact_arg(mode, [110, 97, 116, 105, 118, 101]) { // "native"
+        return ad.ingest_native(data);
+    }
+    return ir.fail_fragment(5, 0, [0; 32]);
+}
+
+fn format_fragment_json(f: ir.Fragment) -> (result: [byte; up_to 1024]) {
+    let w0: bw.ByteWriter = put_v(bw.open(), [123, 34, 118, 97, 108, 105, 100, 34, 58]);
+    let w1: bw.ByteWriter = select(f.valid, put_v(w0, [116, 114, 117, 101]), put_v(w0, [102, 97, 108, 115, 101]));
+    let w2: bw.ByteWriter = bw.put_u64(put_v(w1, [44, 34, 101, 114, 114, 111, 114, 95, 99, 111, 100, 101, 34, 58]), f.error_code);
+    let w3: bw.ByteWriter = bw.put_u64(put_v(w2, [44, 34, 97, 100, 97, 112, 116, 101, 114, 34, 58]), f.provenance.adapter_kind);
+    let w4: bw.ByteWriter = bw.put_u64(put_v(w3, [44, 34, 99, 111, 110, 102, 105, 100, 101, 110, 99, 101, 34, 58]), f.provenance.confidence);
+    let w5: bw.ByteWriter = put_v(w4, [44, 34, 111, 98, 106, 101, 99, 116, 95, 117, 110, 107, 110, 111, 119, 110, 34, 58]);
+    let w6: bw.ByteWriter = select(f.facts.object_was_unknown, put_v(w5, [116, 114, 117, 101]), put_v(w5, [102, 97, 108, 115, 101]));
+    let w7: bw.ByteWriter = bw.put_i64(put_v(w6, [44, 34, 113, 117, 97, 110, 116, 105, 116, 121, 34, 58]), f.facts.quantity);
+    let w8: bw.ByteWriter = put_hex32(put_v(w7, [44, 34, 115, 101, 109, 97, 110, 116, 105, 99, 95, 105, 100, 34, 58, 34]), f.semantic_identity);
+    let w9: bw.ByteWriter = put_hex32(put_v(w8, [34, 44, 34, 115, 111, 117, 114, 99, 101, 95, 105, 100, 34, 58, 34]), f.provenance.source_identity);
+    let w10: bw.ByteWriter = bw.put_u64(put_v(w9, [34, 44, 34, 99, 97, 110, 111, 110, 105, 99, 97, 108, 95, 108, 101, 110, 34, 58]), f.canonical_len);
+    return bw.finish(put_v(w10, [125, 10]));
+}
+
+fn out_error() -> (result: [byte; up_to 1024]) {
+    return [123, 34, 111, 107, 34, 58, 102, 97, 108, 115, 101, 44, 34, 101, 114, 114, 111, 114, 34, 58, 34, 105, 110, 118, 97, 108, 105, 100, 34, 125, 10];
+}
+
+fn main(ctx: app.ApplicationContext) -> (result: app.ApplicationExit)
+    capability fs_root
+    effect fs_list authorized_by fs_root
+    effect fs_read authorized_by fs_root
+{
+    if ctx.argv_count < 2 {
+        return app.ApplicationExit { stdout: out_error(), stderr: [], exit_code: 2 };
+    }
+    let cmd: [byte; up_to 1024] = get_arg(ctx, 0);
+    let arg1: [byte; up_to 1024] = get_arg(ctx, 1);
+
+    // text | structured | native <file>
+    if exact_arg(cmd, [116, 101, 120, 116])
+        || exact_arg(cmd, [115, 116, 114, 117, 99, 116, 117, 114, 101, 100])
+        || exact_arg(cmd, [110, 97, 116, 105, 118, 101])
+    {
+        let fr: FileReadResult = read_granted_file(arg_to_name64(arg1));
+        if !fr.ok {
+            return app.ApplicationExit { stdout: out_error(), stderr: [], exit_code: 1 };
+        }
+        let frag: ir.Fragment = run_adapter_by_name(cmd, fr.data);
+        return app.ApplicationExit {
+            stdout: format_fragment_json(frag),
+            stderr: [],
+            exit_code: select(frag.valid, 0, 1)
+        };
+    }
+
+    // canonical <mode> <file> — emits exact raw canonical.txt bytes
+    if exact_arg(cmd, [99, 97, 110, 111, 110, 105, 99, 97, 108]) && ctx.argv_count >= 3 {
+        let mode: [byte; up_to 1024] = arg1;
+        let fname: [byte; up_to 1024] = get_arg(ctx, 2);
+        let fr: FileReadResult = read_granted_file(arg_to_name64(fname));
+        if !fr.ok {
+            return app.ApplicationExit { stdout: out_error(), stderr: [], exit_code: 1 };
+        }
+        let frag: ir.Fragment = run_adapter_by_name(mode, fr.data);
+        if !frag.valid {
+            return app.ApplicationExit { stdout: format_fragment_json(frag), stderr: [], exit_code: 1 };
+        }
+        return app.success(frag.canonical_bytes[0..frag.canonical_len]);
+    }
+
+    // csv <file>
+    if exact_arg(cmd, [99, 115, 118]) {
+        let fr: FileReadResult = read_granted_file(arg_to_name64(arg1));
+        if !fr.ok {
+            return app.ApplicationExit { stdout: out_error(), stderr: [], exit_code: 1 };
+        }
+        let r: strm.CsvStreamResult = strm.stream_csv_chunked(fr.data, 7);
+        let w0: bw.ByteWriter = put_v(bw.open(), [123, 34, 111, 107, 34, 58]);
+        let w1: bw.ByteWriter = select(r.ok, put_v(w0, [116, 114, 117, 101]), put_v(w0, [102, 97, 108, 115, 101]));
+        let w2: bw.ByteWriter = bw.put_u64(put_v(w1, [44, 34, 108, 105, 110, 101, 115, 34, 58]), r.line_count);
+        let w3: bw.ByteWriter = bw.put_u64(put_v(w2, [44, 34, 102, 105, 101, 108, 100, 115, 34, 58]), r.field_count);
+        let w4: bw.ByteWriter = bw.put_u64(put_v(w3, [44, 34, 101, 114, 114, 111, 114, 95, 99, 111, 100, 101, 34, 58]), r.error_code);
+        return app.ApplicationExit {
+            stdout: bw.finish(put_v(w4, [125, 10])), stderr: [], exit_code: select(r.ok, 0, 1)
+        };
+    }
+
+    // frames <file>
+    if exact_arg(cmd, [102, 114, 97, 109, 101, 115]) {
+        let fr: FileReadResult = read_granted_file(arg_to_name64(arg1));
+        if !fr.ok {
+            return app.ApplicationExit { stdout: out_error(), stderr: [], exit_code: 1 };
+        }
+        let r: strm.FrameStreamResult = strm.stream_frames_chunked(fr.data, 5);
+        let w0: bw.ByteWriter = put_v(bw.open(), [123, 34, 111, 107, 34, 58]);
+        let w1: bw.ByteWriter = select(r.ok, put_v(w0, [116, 114, 117, 101]), put_v(w0, [102, 97, 108, 115, 101]));
+        let w2: bw.ByteWriter = bw.put_u64(put_v(w1, [44, 34, 102, 114, 97, 109, 101, 115, 34, 58]), r.frame_count);
+        let w3: bw.ByteWriter = bw.put_u64(put_v(w2, [44, 34, 112, 97, 121, 108, 111, 97, 100, 95, 98, 121, 116, 101, 115, 34, 58]), r.total_payload_bytes);
+        let w4: bw.ByteWriter = bw.put_u64(put_v(w3, [44, 34, 101, 114, 114, 111, 114, 95, 99, 111, 100, 101, 34, 58]), r.error_code);
+        return app.ApplicationExit {
+            stdout: bw.finish(put_v(w4, [125, 10])), stderr: [], exit_code: select(r.ok, 0, 1)
+        };
+    }
+
+    // manifest <file>
+    if exact_arg(cmd, [109, 97, 110, 105, 102, 101, 115, 116]) {
+        let fr: FileReadResult = read_granted_file(arg_to_name64(arg1));
+        if !fr.ok {
+            return app.ApplicationExit { stdout: out_error(), stderr: [], exit_code: 1 };
+        }
+        let r: strm.ManifestStreamResult = strm.stream_manifest_chunked(fr.data, 11);
+        let w0: bw.ByteWriter = put_v(bw.open(), [123, 34, 111, 107, 34, 58]);
+        let w1: bw.ByteWriter = select(r.ok, put_v(w0, [116, 114, 117, 101]), put_v(w0, [102, 97, 108, 115, 101]));
+        let w2: bw.ByteWriter = bw.put_u64(put_v(w1, [44, 34, 112, 97, 105, 114, 115, 34, 58]), r.pair_count);
+        let w3: bw.ByteWriter = bw.put_u64(put_v(w2, [44, 34, 109, 97, 120, 95, 100, 101, 112, 116, 104, 34, 58]), r.max_depth);
+        let w4: bw.ByteWriter = bw.put_u64(put_v(w3, [44, 34, 101, 114, 114, 111, 114, 95, 99, 111, 100, 101, 34, 58]), r.error_code);
+        return app.ApplicationExit {
+            stdout: bw.finish(put_v(w4, [125, 10])), stderr: [], exit_code: select(r.ok, 0, 1)
+        };
+    }
+
+    // handoff <mode> <file> <accept|reject>
+    if exact_arg(cmd, [104, 97, 110, 100, 111, 102, 102]) && ctx.argv_count >= 4 {
+        let mode: [byte; up_to 1024] = arg1;
+        let fname: [byte; up_to 1024] = get_arg(ctx, 2);
+        let decision: [byte; up_to 1024] = get_arg(ctx, 3);
+        let fr: FileReadResult = read_granted_file(arg_to_name64(fname));
+        if !fr.ok {
+            return app.ApplicationExit { stdout: out_error(), stderr: [], exit_code: 1 };
+        }
+        let frag: ir.Fragment = run_adapter_by_name(mode, fr.data);
+        let do_accept: bool = exact_arg(decision, [97, 99, 99, 101, 112, 116]); // "accept"
+        let rec: cons.ConsumerReceipt = cons.deliver_to_consumer(
+            frag, 1,
+            cons.ConsumerPolicy { accept_fragments: do_accept, expected_schema_version: 1, reject_uncertain: false }
+        );
+        let w0: bw.ByteWriter = put_v(bw.open(), [123, 34, 97, 99, 99, 101, 112, 116, 101, 100, 34, 58]);
+        let w1: bw.ByteWriter = select(rec.accepted, put_v(w0, [116, 114, 117, 101]), put_v(w0, [102, 97, 108, 115, 101]));
+        let w2: bw.ByteWriter = bw.put_u64(put_v(w1, [44, 34, 114, 101, 97, 115, 111, 110, 95, 99, 111, 100, 101, 34, 58]), rec.reason_code);
+        let w3: bw.ByteWriter = put_v(w2, [44, 34, 119, 105, 114, 101, 95, 118, 97, 108, 105, 100, 34, 58]);
+        let w4: bw.ByteWriter = select(rec.wire_valid, put_v(w3, [116, 114, 117, 101]), put_v(w3, [102, 97, 108, 115, 101]));
+        return app.ApplicationExit {
+            stdout: bw.finish(put_v(w4, [125, 10])), stderr: [], exit_code: select(rec.accepted, 0, 1)
+        };
+    }
+
+    // compare <mA> <fA> <mB> <fB>
+    if exact_arg(cmd, [99, 111, 109, 112, 97, 114, 101]) && ctx.argv_count >= 5 {
+        let mA: [byte; up_to 1024] = arg1;
+        let fA: [byte; up_to 1024] = get_arg(ctx, 2);
+        let mB: [byte; up_to 1024] = get_arg(ctx, 3);
+        let fB: [byte; up_to 1024] = get_arg(ctx, 4);
+        let rA: FileReadResult = read_granted_file(arg_to_name64(fA));
+        let rB: FileReadResult = read_granted_file(arg_to_name64(fB));
+        if !rA.ok || !rB.ok {
+            return app.ApplicationExit { stdout: out_error(), stderr: [], exit_code: 1 };
+        }
+        let fragA: ir.Fragment = run_adapter_by_name(mA, rA.data);
+        let fragB: ir.Fragment = run_adapter_by_name(mB, rB.data);
+        let sem_eq: bool = ir.semantically_equal(fragA, fragB);
+        let prov_eq: bool = ir.provenance_equal(fragA, fragB);
+        let w0: bw.ByteWriter = put_v(bw.open(), [123, 34, 115, 101, 109, 97, 110, 116, 105, 99, 95, 101, 113, 117, 97, 108, 34, 58]);
+        let w1: bw.ByteWriter = select(sem_eq, put_v(w0, [116, 114, 117, 101]), put_v(w0, [102, 97, 108, 115, 101]));
+        let w2: bw.ByteWriter = put_v(w1, [44, 34, 112, 114, 111, 118, 101, 110, 97, 110, 99, 101, 95, 101, 113, 117, 97, 108, 34, 58]);
+        let w3: bw.ByteWriter = select(prov_eq, put_v(w2, [116, 114, 117, 101]), put_v(w2, [102, 97, 108, 115, 101]));
+        return app.success(bw.finish(put_v(w3, [125, 10])));
+    }
+
+    return app.ApplicationExit { stdout: out_error(), stderr: [], exit_code: 2 };
+}

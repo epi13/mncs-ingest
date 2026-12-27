@@ -1,0 +1,40 @@
+mncs 0.19;
+
+module mncs.ingest.tests.provenance_unknown_malformed;
+
+use mncs.test.assertions;
+use mncs.test.suite;
+use mncs.ingest.ir.v1 as ir;
+use mncs.ingest.adapters.v1 as ad;
+
+test provenance_confidence_unknown_and_malformed_rejection() -> (result: TestResult) {
+    // 1. Unknown object ("Alice gave Bob 4 pears.") -> valid, object_was_unknown=true, confidence=3 (Uncertain)
+    let f_unk: ir.Fragment = ad.ingest_text([
+        65, 108, 105, 99, 101, 32, 103, 97, 118, 101, 32, 66, 111, 98, 32, 52, 32,
+        112, 101, 97, 114, 115, 46
+    ]);
+    // 2. Native known object -> confidence=1 (Direct), span_count=0 (no invented text offsets)
+    let f_nat: ir.Fragment = ad.ingest_native([
+        123, 34, 101, 118, 101, 110, 116, 95, 99, 111, 100, 101, 34, 58, 49, 44,
+        34, 115, 111, 117, 114, 99, 101, 34, 58, 34, 65, 108, 105, 99, 101, 34, 44,
+        34, 116, 97, 114, 103, 101, 116, 34, 58, 34, 66, 111, 98, 34, 44,
+        34, 111, 98, 106, 101, 99, 116, 95, 99, 111, 100, 101, 34, 58, 49, 44,
+        34, 113, 117, 97, 110, 116, 105, 116, 121, 34, 58, 51, 125
+    ]);
+    // 3. Malformed inputs: empty, unsupported verb, bad JSON, missing field
+    let m_empty: ir.Fragment = ad.ingest_text([]);
+    let m_verb: ir.Fragment = ad.ingest_text([65, 108, 105, 99, 101, 32, 116, 104, 114, 101, 119, 32, 66, 111, 98, 32, 51, 32, 97, 112, 112, 108, 101, 115, 46]);
+    let m_json: ir.Fragment = ad.ingest_structured([123, 34, 98, 97, 100]);
+    let m_missing: ir.Fragment = ad.ingest_structured([123, 34, 101, 118, 101, 110, 116, 34, 58, 34, 116, 114, 97, 110, 115, 102, 101, 114, 34, 125]);
+
+    return from_assertion(equals_bool(
+        true,
+        f_unk.valid && f_unk.facts.object_was_unknown && f_unk.provenance.confidence == 3 && f_unk.provenance.span_count == 5
+            && f_nat.valid && !f_nat.facts.object_was_unknown && f_nat.provenance.confidence == 1 && f_nat.provenance.span_count == 0
+            && !m_empty.valid && m_empty.error_code == 1
+            && !m_verb.valid && m_verb.error_code == 2
+            && !m_json.valid && m_json.error_code == 6
+            && !m_missing.valid && m_missing.error_code == 3,
+        80201
+    ));
+}

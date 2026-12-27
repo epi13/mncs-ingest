@@ -1,0 +1,114 @@
+mncs 0.19;
+
+// mncs.ingest.consumer.v1 — complete typed consumer handoff boundary.
+//
+// Encodes fragments into the canonical 164-byte `mncs.ingest.handoff` wire
+// contract, validates wire framing, correlates receipts with semantic and
+// provenance identities, and enforces consumer acceptance/rejection and
+// schema-version compatibility.
+module mncs.ingest.consumer.v1;
+
+use mncs.std.sha256.v1 as sha256;
+use mncs.ingest.handoff as handoff;
+use mncs.ingest.ir.v1 as ir;
+
+record ConsumerPolicy {
+    accept_fragments: bool,
+    expected_schema_version: u64, // 1 = mncs-ingest/fragment-v1
+    reject_uncertain: bool
+}
+
+record ConsumerReceipt {
+    accepted: bool,
+    // 0=accepted, 1=invalid_fragment, 2=schema_mismatch, 3=consumer_rejected,
+    // 4=uncertain_rejected, 5=handoff_wire_invalid
+    reason_code: u64,
+    wire_valid: bool,
+    completeness: u64,
+    source_identity: [byte; 32],
+    semantic_identity: [byte; 32],
+    wire_bytes: [byte; 164]
+}
+
+fn producer_digest() -> (result: [byte; 32]) {
+    // "mncs-ingest/gen10"
+    return sha256.digest_standard([109, 110, 99, 115, 45, 105, 110, 103, 101, 115, 116, 47, 103, 101, 110, 49, 48]);
+}
+
+fn transform_digest() -> (result: [byte; 32]) {
+    // "mncs-ingest/fragment-v1"
+    return sha256.digest_standard([
+        109, 110, 99, 115, 45, 105, 110, 103, 101, 115, 116, 47,
+        102, 114, 97, 103, 109, 101, 110, 116, 45, 118, 49
+    ]);
+}
+
+fn deliver_to_consumer(
+    frag: ir.Fragment,
+    schema_version: u64,
+    policy: ConsumerPolicy
+) -> (result: ConsumerReceipt) {
+    if !frag.valid {
+        return ConsumerReceipt {
+            accepted: false, reason_code: 1, wire_valid: false, completeness: 3,
+            source_identity: frag.provenance.source_identity,
+            semantic_identity: [0; 32],
+            wire_bytes: [0; 164]
+        };
+    }
+    if schema_version != policy.expected_schema_version {
+        return ConsumerReceipt {
+            accepted: false, reason_code: 2, wire_valid: false, completeness: 3,
+            source_identity: frag.provenance.source_identity,
+            semantic_identity: frag.semantic_identity,
+            wire_bytes: [0; 164]
+        };
+    }
+    if !policy.accept_fragments {
+        return ConsumerReceipt {
+            accepted: false, reason_code: 3, wire_valid: false, completeness: 0,
+            source_identity: frag.provenance.source_identity,
+            semantic_identity: frag.semantic_identity,
+            wire_bytes: [0; 164]
+        };
+    }
+    if policy.reject_uncertain && frag.provenance.confidence == 3 {
+        return ConsumerReceipt {
+            accepted: false, reason_code: 4, wire_valid: false, completeness: 2,
+            source_identity: frag.provenance.source_identity,
+            semantic_identity: frag.semantic_identity,
+            wire_bytes: [0; 164]
+        };
+    }
+
+    let comp: u64 = handoff.canonical_status(frag.facts.object_code, frag.facts.quantity_present);
+    let lossy: u64 = select(frag.facts.object_was_unknown, 4, 0);
+    let wire: [byte; 164] = handoff.encode_fields(
+        1,
+        frag.provenance.adapter_kind,
+        comp,
+        lossy,
+        frag.provenance.source_identity,
+        frag.semantic_identity,
+        producer_digest(),
+        transform_digest()
+    );
+    let w_chk: u64 = handoff.validate(wire[0..164]);
+    if w_chk != 0 {
+        return ConsumerReceipt {
+            accepted: false, reason_code: 5, wire_valid: false, completeness: comp,
+            source_identity: frag.provenance.source_identity,
+            semantic_identity: frag.semantic_identity,
+            wire_bytes: wire
+        };
+    }
+    return ConsumerReceipt {
+        accepted: true,
+        reason_code: 0,
+        wire_valid: true,
+        completeness: comp,
+        source_identity: frag.provenance.source_identity,
+        semantic_identity: frag.semantic_identity,
+        wire_bytes: wire
+    };
+}

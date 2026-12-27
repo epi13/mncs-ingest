@@ -1,0 +1,36 @@
+{
+  "schema_version": "mncs.ingest.native-convergence-evidence/1",
+  "generation": "gen-10",
+  "date": "2026-12-27",
+  "repository": "mncs-ingest",
+  "baseline_commit": "c07cfbc",
+  "baseline": {
+    "rust_source_files": 15,
+    "rust_source_lines": 3007,
+    "rust_test_files": 14,
+    "rust_test_lines": 1880,
+    "vendored_stdlib_files": 9,
+    "native_mncs_files": 11,
+    "native_test_suites": 0
+  },
+  "converted": {
+    "rust_source_files": 0,
+    "rust_test_files": 0,
+    "vendored_stdlib_files": 0,
+    "native_mncs_modules": 16,
+    "native_test_suites": 4,
+    "native_tests_passed": 4,
+    "native_tests_total": 4
+  },
+  "verified_invariants": {
+    "byte_for_byte_canonical_txt_parity_all_4_adapters": true,
+    "unseen_active_passive_convergence": true,
+    "direction_reversal_separation": true,
+    "unknown_object_uncertainty_preserved": true,
+    "malformed_verb_rejected": true,
+    "accepting_and_rejecting_consumer_handoff": true,
+    "csv_manifest_chunk_boundary_independence": true,
+    "truncated_binary_frame_rejected": true,
+    "semantic_policy_mutation_detected": true
+  }
+}

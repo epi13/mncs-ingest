@@ -1,0 +1,336 @@
+mncs 0.19;
+
+// mncs.ingest.adapters.v1 — pure MNCS-Lang source adapters for:
+// 1. Bounded active/passive natural-language text (`ingest_text`)
+// 2. Structured JSON transfer events (`ingest_structured`)
+// 3. Native MNCS-coded JSON observations (`ingest_native`)
+//
+// All adapters process real externally supplied bytes, delegate lexical/grammar
+// and validation policy to `mncs.ingest.parse`, `mncs.ingest.vocab`,
+// `mncs.ingest.frame`, `mncs.flow.nest`, and `mncs.flow.manifest`, and preserve
+// exact byte-offset provenance spans.
+module mncs.ingest.adapters.v1;
+
+use mncs.std.sha256.v1 as sha256;
+use mncs.ingest.parse as parse;
+use mncs.ingest.vocab as vocab;
+use mncs.ingest.frame as frame;
+use mncs.ingest.handoff as handoff;
+use mncs.flow.nest as nest;
+use mncs.flow.manifest as manifest;
+use mncs.ingest.ir.v1 as ir;
+
+fn slice_to_64(src: [byte; up_to 64], start: i64, len: i64) -> (result: [byte; 64]) {
+    if start < 0 || len <= 0 {
+        return [0; 64];
+    }
+    let st: u64 = start as u64;
+    let ln: u64 = len as u64;
+    if st +% ln > src.len || ln > 64 {
+        return [0; 64];
+    }
+    let z: [byte; 64] = [0; 64];
+    return copy_span(z, 0, src, st, ln);
+}
+
+fn view_to_512(src: [byte; up_to 1024]) -> (result: [byte; 512]) {
+    let lim: u64 = select(src.len <= 512, src.len, 512);
+    if lim == 0 {
+        return [0; 512];
+    }
+    let z: [byte; 512] = [0; 512];
+    return copy_span(z, 0, src, 0, lim);
+}
+
+fn key_eq(k: [byte; 32], klen: u64, lit: [byte; up_to 32]) -> (result: bool) {
+    if klen != lit.len {
+        return false;
+    }
+    iterate i over lit carrying same: bool = true {
+        next same = same && (k[i] == lit[i]);
+    }
+    return same;
+}
+
+// --- 1. Bounded Active & Passive Natural-Language Text Adapter ---
+
+fn ingest_text(raw: [byte; up_to 1024]) -> (result: ir.Fragment) {
+    let src_id: [byte; 32] = sha256.digest_standard(raw);
+    if raw.len == 0 {
+        return ir.fail_fragment(1, 1, src_id);
+    }
+    if raw.len > 64 {
+        return ir.fail_fragment(8, 1, src_id);
+    }
+    let z64: [byte; 64] = [0; 64];
+    let buf64: [byte; 64] = copy_span(z64, 0, raw, 0, raw.len);
+    let view64: [byte; up_to 64] = buf64[0..raw.len];
+
+    let tp: parse.TransferParse = parse.parse_transfer(view64, raw.len);
+    if tp.status != 0 {
+        // Map parse status: 1=unsupported_verb, 2=missing_field, 3=malformed_quantity, 4=bad_shape, 5=empty
+        let ec: u64 = select(tp.status == 5, 1, select(tp.status == 1, 2, select(tp.status == 2, 3, select(tp.status == 3, 4, 5))));
+        return ir.fail_fragment(ec, 1, src_id);
+    }
+
+    let obj_unknown: bool = handoff.object_status(tp.object_code) != 0;
+    let facts: ir.CanonicalFacts = ir.CanonicalFacts {
+        event_code: 1,
+        source_len: tp.source_length as u64,
+        source: slice_to_64(view64, tp.source_start, tp.source_length),
+        target_len: tp.target_length as u64,
+        target: slice_to_64(view64, tp.target_start, tp.target_length),
+        object_code: tp.object_code,
+        object_was_unknown: obj_unknown,
+        object_len: tp.object_length as u64,
+        object_spelling: slice_to_64(view64, tp.object_start, tp.object_length),
+        quantity_present: tp.quantity_present,
+        quantity: tp.quantity
+    };
+
+    let s0: ir.Span = ir.Span { role_code: 1, start: tp.verb_start as u64, length: tp.verb_length as u64 };
+    let s1: ir.Span = ir.Span { role_code: 2, start: tp.source_start as u64, length: tp.source_length as u64 };
+    let s2: ir.Span = ir.Span { role_code: 3, start: tp.target_start as u64, length: tp.target_length as u64 };
+    let s3: ir.Span = ir.Span { role_code: 4, start: tp.object_start as u64, length: tp.object_length as u64 };
+    let s4: ir.Span = select(
+        tp.quantity_present,
+        ir.Span { role_code: 5, start: tp.quantity_start as u64, length: tp.quantity_length as u64 },
+        ir.empty_span()
+    );
+    let spans: [ir.Span; 5] = [s0, s1, s2, s3, s4];
+    let sc: u64 = select(tp.quantity_present, 5, 4);
+    return ir.assemble_fragment(1, raw, facts, spans, sc);
+}
+
+// --- 2. Structured JSON Event Adapter ---
+
+record JsonExtractState {
+    event_code: i64,
+    has_event: bool,
+    source_len: u64,
+    source: [byte; 64],
+    has_source: bool,
+    target_len: u64,
+    target: [byte; 64],
+    has_target: bool,
+    object_code: i64,
+    object_len: u64,
+    object_spelling: [byte; 64],
+    has_object: bool,
+    quantity_present: bool,
+    quantity: i64,
+    bad_field: bool,
+    spans: [ir.Span; 5]
+}
+
+fn empty_json_state() -> (result: JsonExtractState) {
+    return JsonExtractState {
+        event_code: 0, has_event: false,
+        source_len: 0, source: [0; 64], has_source: false,
+        target_len: 0, target: [0; 64], has_target: false,
+        object_code: 0, object_len: 0, object_spelling: [0; 64], has_object: false,
+        quantity_present: false, quantity: 0,
+        bad_field: false,
+        spans: [ir.empty_span(); 5]
+    };
+}
+
+fn safe_pair_at(live: bool, doc: [byte; 512], doc_len: u64, idx: u64) -> (result: manifest.PairOut) {
+    if !live {
+        return manifest.PairOut {
+            status: 1, key: [0; 32], key_len: 0, kstart: 0, kind: 0,
+            sval: [0; 64], sval_len: 0, ival: 0, bval: false, vstart: 0, vlen: 0
+        };
+    }
+    return manifest.pair_at(doc, doc_len, idx);
+}
+
+fn safe_classify_event(live: bool, sval: [byte; 64], slen: u64, fallback: i64) -> (result: i64) {
+    if !live || slen == 0 || slen > 64 {
+        return fallback;
+    }
+    return vocab.classify_event(sval[0..slen], 0, slen);
+}
+
+fn safe_classify_object(live: bool, sval: [byte; 64], slen: u64, fallback: i64) -> (result: i64) {
+    if !live || slen == 0 || slen > 64 {
+        return fallback;
+    }
+    return vocab.classify_object(sval[0..slen], 0, slen);
+}
+
+fn ingest_structured(raw: [byte; up_to 1024]) -> (result: ir.Fragment) {
+    let src_id: [byte; 32] = sha256.digest_standard(raw);
+    if raw.len == 0 {
+        return ir.fail_fragment(1, 2, src_id);
+    }
+    if raw.len > 512 {
+        return ir.fail_fragment(8, 2, src_id);
+    }
+    let doc: [byte; 512] = view_to_512(raw);
+    let pcnt: i64 = manifest.pair_count(doc, raw.len);
+    if pcnt <= 0 {
+        return ir.fail_fragment(6, 2, src_id);
+    }
+    let lim: u64 = select((pcnt as u64) <= 12, pcnt as u64, 12);
+    iterate i up_to 12 carrying st: JsonExtractState = empty_json_state() {
+        let live: bool = i < lim && !st.bad_field;
+        let po: manifest.PairOut = safe_pair_at(live, doc, raw.len, i);
+        let ok: bool = live && po.status == 0;
+        let is_event: bool = ok && key_eq(po.key, po.key_len, [101, 118, 101, 110, 116]); // "event"
+        let is_from: bool = ok && key_eq(po.key, po.key_len, [102, 114, 111, 109]); // "from"
+        let is_to: bool = ok && key_eq(po.key, po.key_len, [116, 111]); // "to"
+        let is_obj: bool = ok && key_eq(po.key, po.key_len, [111, 98, 106, 101, 99, 116]); // "object"
+        let is_qty: bool = ok && key_eq(po.key, po.key_len, [113, 117, 97, 110, 116, 105, 116, 121]); // "quantity"
+
+        let ev_cls: i64 = safe_classify_event(is_event && po.kind == manifest.kind_string(), po.sval, po.sval_len, st.event_code);
+        let ob_cls: i64 = safe_classify_object(is_obj && po.kind == manifest.kind_string(), po.sval, po.sval_len, st.object_code);
+
+        let sp0: [ir.Span; 5] = select(is_event, replace(st.spans, 0, ir.Span { role_code: 1, start: po.vstart, length: po.vlen }), st.spans);
+        let sp1: [ir.Span; 5] = select(is_from, replace(sp0, 1, ir.Span { role_code: 2, start: po.vstart, length: po.vlen }), sp0);
+        let sp2: [ir.Span; 5] = select(is_to, replace(sp1, 2, ir.Span { role_code: 3, start: po.vstart, length: po.vlen }), sp1);
+        let sp3: [ir.Span; 5] = select(is_obj, replace(sp2, 3, ir.Span { role_code: 4, start: po.vstart, length: po.vlen }), sp2);
+        let sp4: [ir.Span; 5] = select(is_qty, replace(sp3, 4, ir.Span { role_code: 5, start: po.vstart, length: po.vlen }), sp3);
+
+        let bad_here: bool = (live && po.status > 1)
+            || (is_event && po.kind != manifest.kind_string())
+            || (is_from && (po.kind != manifest.kind_string() || po.sval_len == 0))
+            || (is_to && (po.kind != manifest.kind_string() || po.sval_len == 0))
+            || (is_obj && (po.kind != manifest.kind_string() || po.sval_len == 0))
+            || (is_qty && po.kind != manifest.kind_int());
+
+        next st = JsonExtractState {
+            event_code: ev_cls,
+            has_event: st.has_event || is_event,
+            source_len: select(is_from, po.sval_len, st.source_len),
+            source: select(is_from, po.sval, st.source),
+            has_source: st.has_source || is_from,
+            target_len: select(is_to, po.sval_len, st.target_len),
+            target: select(is_to, po.sval, st.target),
+            has_target: st.has_target || is_to,
+            object_code: ob_cls,
+            object_len: select(is_obj, po.sval_len, st.object_len),
+            object_spelling: select(is_obj, po.sval, st.object_spelling),
+            has_object: st.has_object || is_obj,
+            quantity_present: st.quantity_present || is_qty,
+            quantity: select(is_qty, po.ival, st.quantity),
+            bad_field: st.bad_field || bad_here,
+            spans: sp4
+        };
+    }
+
+    if st.bad_field {
+        return ir.fail_fragment(6, 2, src_id);
+    }
+    if !st.has_event || !st.has_source || !st.has_target || !st.has_object {
+        return ir.fail_fragment(3, 2, src_id);
+    }
+    let val_code: i64 = frame.validate_structured(
+        st.event_code, st.has_source, st.has_target, st.quantity_present, st.quantity
+    );
+    if val_code != 0 {
+        return ir.fail_fragment(7, 2, src_id);
+    }
+
+    let obj_unknown: bool = handoff.object_status(st.object_code) != 0;
+    let facts: ir.CanonicalFacts = ir.CanonicalFacts {
+        event_code: st.event_code,
+        source_len: st.source_len,
+        source: st.source,
+        target_len: st.target_len,
+        target: st.target,
+        object_code: st.object_code,
+        object_was_unknown: obj_unknown,
+        object_len: st.object_len,
+        object_spelling: st.object_spelling,
+        quantity_present: st.quantity_present,
+        quantity: st.quantity
+    };
+    let sc: u64 = select(st.quantity_present, 5, 4);
+    return ir.assemble_fragment(2, raw, facts, st.spans, sc);
+}
+
+// --- 3. Native MNCS-Coded JSON Adapter ---
+
+fn ingest_native(raw: [byte; up_to 1024]) -> (result: ir.Fragment) {
+    let src_id: [byte; 32] = sha256.digest_standard(raw);
+    if raw.len == 0 {
+        return ir.fail_fragment(1, 3, src_id);
+    }
+    if raw.len > 512 {
+        return ir.fail_fragment(8, 3, src_id);
+    }
+    let doc: [byte; 512] = view_to_512(raw);
+    let pcnt: i64 = manifest.pair_count(doc, raw.len);
+    if pcnt <= 0 {
+        return ir.fail_fragment(6, 3, src_id);
+    }
+    let lim: u64 = select((pcnt as u64) <= 12, pcnt as u64, 12);
+    iterate i up_to 12 carrying st: JsonExtractState = empty_json_state() {
+        let live: bool = i < lim && !st.bad_field;
+        let po: manifest.PairOut = safe_pair_at(live, doc, raw.len, i);
+        let ok: bool = live && po.status == 0;
+        // "event_code", "source", "target", "object_code", "quantity"
+        let is_ec: bool = ok && key_eq(po.key, po.key_len, [101, 118, 101, 110, 116, 95, 99, 111, 100, 101]);
+        let is_src: bool = ok && key_eq(po.key, po.key_len, [115, 111, 117, 114, 99, 101]);
+        let is_tgt: bool = ok && key_eq(po.key, po.key_len, [116, 97, 114, 103, 101, 116]);
+        let is_oc: bool = ok && key_eq(po.key, po.key_len, [111, 98, 106, 101, 99, 116, 95, 99, 111, 100, 101]);
+        let is_qty: bool = ok && key_eq(po.key, po.key_len, [113, 117, 97, 110, 116, 105, 116, 121]);
+
+        let bad_here: bool = (live && po.status > 1)
+            || (is_ec && po.kind != manifest.kind_int())
+            || (is_src && (po.kind != manifest.kind_string() || po.sval_len == 0))
+            || (is_tgt && (po.kind != manifest.kind_string() || po.sval_len == 0))
+            || (is_oc && po.kind != manifest.kind_int())
+            || (is_qty && po.kind != manifest.kind_int());
+
+        next st = JsonExtractState {
+            event_code: select(is_ec, po.ival, st.event_code),
+            has_event: st.has_event || is_ec,
+            source_len: select(is_src, po.sval_len, st.source_len),
+            source: select(is_src, po.sval, st.source),
+            has_source: st.has_source || is_src,
+            target_len: select(is_tgt, po.sval_len, st.target_len),
+            target: select(is_tgt, po.sval, st.target),
+            has_target: st.has_target || is_tgt,
+            object_code: select(is_oc, po.ival, st.object_code),
+            object_len: st.object_len,
+            object_spelling: st.object_spelling,
+            has_object: st.has_object || is_oc,
+            quantity_present: st.quantity_present || is_qty,
+            quantity: select(is_qty, po.ival, st.quantity),
+            bad_field: st.bad_field || bad_here,
+            spans: st.spans
+        };
+    }
+
+    if st.bad_field {
+        return ir.fail_fragment(6, 3, src_id);
+    }
+    if !st.has_event || !st.has_source || !st.has_target || !st.has_object {
+        return ir.fail_fragment(3, 3, src_id);
+    }
+    let val_code: i64 = frame.validate_structured(
+        st.event_code, st.has_source, st.has_target, st.quantity_present, st.quantity
+    );
+    if val_code != 0 {
+        return ir.fail_fragment(7, 3, src_id);
+    }
+
+    let obj_unknown: bool = handoff.object_status(st.object_code) != 0;
+    let facts: ir.CanonicalFacts = ir.CanonicalFacts {
+        event_code: st.event_code,
+        source_len: st.source_len,
+        source: st.source,
+        target_len: st.target_len,
+        target: st.target,
+        object_code: st.object_code,
+        object_was_unknown: obj_unknown,
+        object_len: st.object_len,
+        object_spelling: st.object_spelling,
+        quantity_present: st.quantity_present,
+        quantity: st.quantity
+    };
+    // Native observations do not invent text byte offsets.
+    return ir.assemble_fragment(3, raw, facts, [ir.empty_span(); 5], 0);
+}

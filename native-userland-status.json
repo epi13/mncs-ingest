@@ -1,22 +1,30 @@
 {
   "schema_version": "mncs.native-userland-status/1",
   "repository_id": "mncs-ingest",
-  "status": "native_semantic_normalization_with_foreign_adapters",
-  "canonical_entrypoint": "LanguageRuntime facade plus adapter-owned transport parsing",
+  "status": "native_pure_gen10",
+  "canonical_entrypoint": "apps/mncs-ingest-cli.json (programs/mncs_ingest_cli.mncs)",
   "native_sources": {
+    "cli": "programs/mncs_ingest_cli.mncs",
+    "semantic_ir": "language/mncs/ingest/ir.mncs",
+    "adapters": "language/mncs/ingest/adapters.mncs",
+    "consumer_handoff": "language/mncs/ingest/consumer.mncs",
+    "streaming": "language/mncs/ingest/streaming.mncs",
     "bounded_transfer_parse": "language/mncs/ingest/parse.mncs",
     "vocabulary_and_spelling_policy": "language/mncs/ingest/vocab.mncs",
     "canonical_frame_validation": "language/mncs/ingest/frame.mncs",
-    "typed_store_handoff": "language/mncs/ingest/handoff.mncs"
+    "typed_store_handoff": "language/mncs/ingest/handoff.mncs",
+    "flow_streaming": "language/mncs/flow/*.mncs"
   },
-  "host_paths": [
-    {"path": "src/adapters/", "role": "external representation parsing and foreign adapter mechanics", "canonical": false},
-    {"path": "src/ir.rs", "role": "typed Rust transport carrier and compatibility serialization", "canonical": false},
-    {"path": "src/envelope.rs", "role": "external envelope and source identity boundary", "canonical": false}
+  "native_test_suites": [
+    "tests/native/convergence_and_separation_tests.mncs",
+    "tests/native/provenance_unknown_malformed_tests.mncs",
+    "tests/native/streaming_csv_frames_manifest_tests.mncs",
+    "tests/native/consumer_and_authority_tests.mncs"
   ],
-  "native_shadow_slices": [
-    "Rust Fragment assembly remains a differential/reference carrier while typed handoff adoption expands",
-    "object_label remains a human projection spelling, not semantic classification"
-  ],
-  "next_migration_slice": "have the Commons pressure adapter emit the typed handoff directly and retain Rust JSON only at the external boundary"
+  "host_paths": [],
+  "host_fallback": {
+    "allowed": false,
+    "failure_mode": "fail_closed",
+    "silent_fallback": false
+  }
 }

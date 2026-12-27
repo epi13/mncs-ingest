@@ -1,0 +1,13 @@
+{
+  "schema_version": "mncs.native-application/1",
+  "application_identity": "mncs-ingest.native-cli",
+  "source": "../programs/mncs_ingest_cli.mncs",
+  "module": "mncs.ingest.cli.v1",
+  "entry_function": "main",
+  "profile": "0.19",
+  "libraries": [],
+  "environment_keys": [],
+  "required_capabilities": [
+    "fs_root"
+  ]
+}

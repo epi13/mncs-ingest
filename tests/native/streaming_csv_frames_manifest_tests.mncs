@@ -1,0 +1,45 @@
+mncs 0.19;
+
+module mncs.ingest.tests.streaming_csv_frames_manifest;
+
+use mncs.test.assertions;
+use mncs.test.suite;
+use mncs.ingest.streaming.v1 as strm;
+
+test csv_and_manifest_chunk_boundary_independence() -> (result: TestResult) {
+    // CSV-lite with backslash escape: "a,b,c\nx\,y,z\n1,2,3\n" -> 3 lines, 8 fields
+    let csv: [byte; up_to 1024] = [
+        97, 44, 98, 44, 99, 10,
+        120, 92, 44, 121, 44, 122, 10,
+        49, 44, 50, 44, 51, 10
+    ];
+    let c1: strm.CsvStreamResult = strm.stream_csv_chunked(csv, 1);
+    let c3: strm.CsvStreamResult = strm.stream_csv_chunked(csv, 3);
+    let c7: strm.CsvStreamResult = strm.stream_csv_chunked(csv, 7);
+    let c256: strm.CsvStreamResult = strm.stream_csv_chunked(csv, 256);
+
+    // Manifest JSON: {"a":"one","b":42,"c":true}
+    let man: [byte; up_to 1024] = [
+        123, 34, 97, 34, 58, 34, 111, 110, 101, 34, 44,
+        34, 98, 34, 58, 52, 50, 44,
+        34, 99, 34, 58, 116, 114, 117, 101, 125
+    ];
+    let m1: strm.ManifestStreamResult = strm.stream_manifest_chunked(man, 1);
+    let m5: strm.ManifestStreamResult = strm.stream_manifest_chunked(man, 5);
+    let m64: strm.ManifestStreamResult = strm.stream_manifest_chunked(man, 64);
+
+    // Truncated binary frame (magic 67, 77, version 1, kind 1, len 10, only 2 payload bytes) -> truncated (5)
+    let trunc: [byte; up_to 1024] = [67, 77, 1, 1, 10, 0, 65, 66];
+    let f_tr: strm.FrameStreamResult = strm.stream_frames_chunked(trunc, 3);
+
+    return from_assertion(equals_bool(
+        true,
+        c1.ok && c3.ok && c7.ok && c256.ok
+            && c1.line_count == 3 && c1.field_count == 8
+            && c1.digest == c3.digest && c1.digest == c7.digest && c1.digest == c256.digest
+            && m1.ok && m5.ok && m64.ok
+            && m1.pair_count == 3 && m5.pair_count == 3 && m64.pair_count == 3
+            && !f_tr.ok && f_tr.error_code == 5,
+        80301
+    ));
+}
