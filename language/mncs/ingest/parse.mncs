@@ -1,4 +1,4 @@
-mncs 0.13;
+mncs 0.19;
 
 // mncs.ingest.parse — bounded transfer-sentence parser.
 //
@@ -90,7 +90,7 @@ fn classify_all(text: [byte; up_to 64], split: SplitState) -> (result: ClassStat
     iterate j over starts carrying st: ClassState = seed {
         let live: bool = j < count;
         let slot: u64 = select(live, j, 0);
-        let class: i64 = vocab.classify_word(text, starts[slot], lens[slot]);
+        let class: i64 = vocab.classify_word(vocab.word_view(text, starts[slot], lens[slot]));
         let is_verb: bool = live && (class == vocab.class_verb_active() || class == vocab.class_verb_passive());
         let is_from: bool = live && class == vocab.class_from();
         let first_verb: bool = is_verb && st.verb_count == 0;
@@ -152,17 +152,18 @@ fn assign_roles(text: [byte; up_to 64], split: SplitState, cls: ClassState) -> (
         let objectish: bool = live && (class == vocab.class_object() || class == vocab.class_candidate());
         let take_object: bool = fresh && objectish && after_verb && st.object_idx == 0 - 1;
         let take_quantity: bool = fresh && live && class == vocab.class_number() && after_verb && st.quantity_idx == 0 - 1;
-        let first_byte: byte = vocab.span_byte(text, ws, wl, 0);
+        let word: [byte; up_to 64] = vocab.word_view(text, ws, wl);
+        let first_byte: byte = vocab.first_byte(word);
         let looks_numeric: bool = live && vocab.is_digit(first_byte) && class == vocab.class_number();
         let numeric_spoil: bool = live && vocab.is_digit(first_byte) && vocab.bool_not(looks_numeric) && after_verb;
-        let parsed: vocab.NumParse = vocab.classify_word_number(text, ws, wl);
+        let parsed: vocab.NumParse = vocab.classify_word_number(word);
         next st = AssignState {
             status: st.status,
             verb: st.verb,
             source_idx: select(take_source, ji, st.source_idx),
             target_idx: select(take_target, ji, st.target_idx),
             object_idx: select(take_object, ji, st.object_idx),
-            object_code: select(take_object, vocab.classify_object(text, ws, wl), st.object_code),
+            object_code: select(take_object, vocab.classify_object(word), st.object_code),
             quantity_idx: select(take_quantity, ji, st.quantity_idx),
             quantity: select(take_quantity && parsed.ok, parsed.value, st.quantity),
             quantity_present: st.quantity_present || take_quantity,

@@ -149,14 +149,14 @@ fn safe_classify_event(live: bool, sval: [byte; 64], slen: u64, fallback: i64) -
     if !live || slen == 0 || slen > 64 {
         return fallback;
     }
-    return vocab.classify_event(sval[0..slen], 0, slen);
+    return vocab.classify_event(sval[0..slen]);
 }
 
 fn safe_classify_object(live: bool, sval: [byte; 64], slen: u64, fallback: i64) -> (result: i64) {
     if !live || slen == 0 || slen > 64 {
         return fallback;
     }
-    return vocab.classify_object(sval[0..slen], 0, slen);
+    return vocab.classify_object(sval[0..slen]);
 }
 
 fn ingest_structured(raw: [byte; up_to 1024]) -> (result: ir.Fragment) {

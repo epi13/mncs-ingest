@@ -105,7 +105,7 @@ canonical semantic state.
 
 ---
 
-## INGEST-P-002 — No arbitrary view sub-slicing (partially relieved by 0.14)
+## INGEST-P-002 — Bounded word sub-slicing (verified on Gen-10)
 
 ## Problem
 A streaming decoder needs a bounded zero-copy cursor that advances
@@ -123,20 +123,24 @@ Bounded borrow-slices over views with compiler-checked bounds, so a
 callee receives a view it cannot index out of.
 
 ## Current result
-Partially relieved at 0.14: `copy_span(dst, dst_at, src, src_at, len)`
-stages spans into exact buffers, exact arrays slice to views
-(`buf[0..n]`), and views narrow (`[E; up_to A]` → `[E; up_to B]`).
-Still missing: `view[a..b]` sub-slicing of a view directly. Tranche A
-proves the composition (`stage` + `copy_span` + narrow) and records
-where it falls short.
+Profile 0.19 accepts direct slicing of a bounded view. The parser calls
+`word_view` with the original offsets. A wrapped endpoint or an endpoint
+past the actual input returns an empty view. Classifiers receive the word
+alone and can slice its plural stem again. The facade retains its original
+signatures. Invalid oversized requests no longer classify a truncated word.
 
 ## Architectural impact
-Span-triple convention retained in `vocab.mncs`; new streaming code
-stages through exact buffers with extra copies that a sub-slice would
-avoid (measured in Tranche A benchmarks as copies/byte).
+The vocabulary path no longer stages bytes or repeats offset arithmetic
+inside classifiers. C11 lowering uses the source base plus an offset and a
+new length for both slices. Streaming joins of discontiguous chunks still
+need separate storage. This result makes no allocation claim for other
+backends.
 
-## Severity
-Major (was blocker-adjacent; 0.14 reduced it).
+## Verification
+Run `tests/native/word_views.mncs` alongside the native convergence and
+provenance suites. Compiler bb91911 proves all four view ranges and three
+index obligations in `language/mncs/ingest/vocab.mncs`. Four exact loop
+costs and four machine intents remain UNKNOWN.
 
 ## Owning layer
 Borrow/view model; compiler (bounds discharge for dynamic ranges).
@@ -205,8 +209,7 @@ explicit miss) with identical values on every backend.
 Partially relieved: `mncs.std.text_map.v1` provides exactly this
 (`lookup16/lookup32` over caller-owned tables, last-entry-wins). It is
 adopted via vendoring (`language/vendor/`); keys must still be staged
-into exact `[byte; 16]` buffers first (needs INGEST-P-002 fully solved
-to be zero-copy).
+into exact `[byte; 16]` buffers first under that exact-width API.
 
 ## Architectural impact
 Linear chains retained in the transfer slice (stable, tested);
@@ -491,7 +494,7 @@ runtime span checks.
 Reproduces at 0.14: generics cover exact sizes and needle widths
 (`text_scan.contains<N>`), but view capacities are fixed per
 signature. (Note: exact→view `[0..n]` slicing exists; view→view
-sub-slicing does not — see INGEST-P-002.)
+sub-slicing was subsequently verified in INGEST-P-002.)
 
 ## Architectural impact
 Duplicated folds per width in `lines.mncs`/`frames.mncs`; vendored

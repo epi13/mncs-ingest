@@ -1,4 +1,4 @@
-mncs 0.13;
+mncs 0.19;
 
 // mncs.ingest.vocab — closed-vocabulary tables and byte-level word
 // classifiers for the deterministic convergence slice.
@@ -10,14 +10,8 @@ mncs 0.13;
 // but never allocates strings, because the language has no string type
 // (see docs/LANGUAGE_PRESSURE.md, P-STRING-01).
 //
-// All classifiers are span-based — `(text, start, length)` — because the
-// language has no substring or view-slicing primitive, so a parser cannot
-// carve a word out of a sentence any other way (P-STRING-02). The
-// structured adapter reuses the same entry points with `start = 0`.
-//
-// Bounds: spans longer than 16 bytes never classify as words; keyword
-// tables are at most 8 bytes. Every function is total: lengths clamp into
-// storage, and strict `select` keeps every projection in range.
+// The parser keeps offsets for provenance. Classifiers receive only the
+// bounded word, so adjacent bytes cannot participate in a match.
 module mncs.ingest.vocab;
 
 // Canonical code: the only event kind in the slice.
@@ -122,34 +116,23 @@ fn bool_not(value: bool) -> (result: bool) {
     return select(value, false, true);
 }
 
-// One byte of a span, or zero past the end. Callers always pair this with
-// an explicit `live` guard; the zero is only a totality witness.
-fn span_byte(text: [byte; up_to 64], start: u64, length: u64, at: u64) -> (result: byte) {
-    let tlen: u64 = select(length <= text.len, length, text.len);
-    let pos: u64 = start +% at;
-    let live: bool = at < tlen && pos < text.len;
-    return select(live, text[select(live, pos, 0)], (0) as byte);
+// Reject wrapped or out-of-range spans before forming the view.
+fn word_view(text: [byte; up_to 64], start: u64, length: u64) -> (result: [byte; up_to 64]) {
+    let end: u64 = start +% length;
+    if start > end || end > text.len { return text[0..0]; }
+    return text[start..end];
 }
 
-// ASCII case-insensitive span equality against a keyword table.
-fn span_eq(text: [byte; up_to 64], start: u64, length: u64, target: [byte; 8], target_length: u64) -> (result: bool) {
-    let tlen: u64 = select(length <= text.len, length, text.len);
-    let valid: bool = tlen == target_length && target_length <= target.len && tlen <= 16;
-    iterate i over target carrying same: bool = valid {
-        let live: bool = i < target_length && i < tlen;
-        next same = same && select(live, eq_fold(span_byte(text, start, length, i), target[i]), true);
-    }
-    return same;
+fn first_byte(word: [byte; up_to 64]) -> (result: byte) {
+    if word.len == 0 { return (0) as byte; }
+    return word[0];
 }
 
-// Prefix variant used for singular/plural convergence: the first
-// `target_length` span bytes must match the table spelling.
-fn span_prefix_eq(text: [byte; up_to 64], start: u64, length: u64, target: [byte; 8], target_length: u64) -> (result: bool) {
-    let tlen: u64 = select(length <= text.len, length, text.len);
-    let valid: bool = tlen >= target_length && target_length <= target.len && tlen <= 16;
-    iterate i over target carrying same: bool = valid {
-        let live: bool = i < target_length && i < tlen;
-        next same = same && select(live, eq_fold(span_byte(text, start, length, i), target[i]), true);
+// Compare only bytes inside the word. Empty input never indexes byte zero.
+fn span_eq(text: [byte; up_to 64], target: [byte; 8], target_length: u64) -> (result: bool) {
+    if text.len != target_length || target_length > target.len { return false; }
+    iterate i over text carrying same: bool = true {
+        next same = same && eq_fold(text[i], target[i]);
     }
     return same;
 }
@@ -194,30 +177,30 @@ fn token_transfer() -> (result: [byte; 8]) {
     return [(116) as byte, (114) as byte, (97) as byte, (110) as byte, (115) as byte, (102) as byte, (101) as byte, (114) as byte];
 }
 
-fn is_give_verb(text: [byte; up_to 64], start: u64, length: u64) -> (result: bool) {
-    return span_eq(text, start, length, token_gave(), 4)
-        || span_eq(text, start, length, token_give(), 4)
-        || span_eq(text, start, length, token_gives(), 5);
+fn is_give_verb(text: [byte; up_to 64]) -> (result: bool) {
+    return span_eq(text, token_gave(), 4)
+        || span_eq(text, token_give(), 4)
+        || span_eq(text, token_gives(), 5);
 }
 
-fn is_receive_verb(text: [byte; up_to 64], start: u64, length: u64) -> (result: bool) {
-    return span_eq(text, start, length, token_received(), 8)
-        || span_eq(text, start, length, token_receive(), 7)
-        || span_eq(text, start, length, token_receives(), 8);
+fn is_receive_verb(text: [byte; up_to 64]) -> (result: bool) {
+    return span_eq(text, token_received(), 8)
+        || span_eq(text, token_receive(), 7)
+        || span_eq(text, token_receives(), 8);
 }
 
-fn is_from_word(text: [byte; up_to 64], start: u64, length: u64) -> (result: bool) {
-    return span_eq(text, start, length, token_from(), 4);
+fn is_from_word(text: [byte; up_to 64]) -> (result: bool) {
+    return span_eq(text, token_from(), 4);
 }
 
 // Canonical event classification for the structured adapter: the event
 // spelling crosses as bytes and MNCS decides, so JSON "give"/"gave" and
 // "transfer" converge without host-side tables.
-fn classify_event(text: [byte; up_to 64], start: u64, length: u64) -> (result: i64) {
-    if span_eq(text, start, length, token_transfer(), 8) {
+fn classify_event(text: [byte; up_to 64]) -> (result: i64) {
+    if span_eq(text, token_transfer(), 8) {
         return event_transfer();
     }
-    if is_give_verb(text, start, length) {
+    if is_give_verb(text) {
         return event_transfer();
     }
     return 0;
@@ -226,21 +209,21 @@ fn classify_event(text: [byte; up_to 64], start: u64, length: u64) -> (result: i
 // Object classification with singular/plural convergence: "apples"
 // matches "apple" with one trailing s/S stripped. Unknown words stay 0;
 // the host preserves their original spelling as an explicit unknown.
-fn classify_object(text: [byte; up_to 64], start: u64, length: u64) -> (result: i64) {
-    let tlen: u64 = select(length <= text.len, length, text.len);
-    if span_eq(text, start, length, token_apple(), 5) {
+fn classify_object(text: [byte; up_to 64]) -> (result: i64) {
+    let tlen: u64 = text.len;
+    if span_eq(text, token_apple(), 5) {
         return object_apple();
     }
-    if span_eq(text, start, length, token_orange(), 6) {
+    if span_eq(text, token_orange(), 6) {
         return object_orange();
     }
     if tlen >= 2 && tlen <= 16 {
-        let last: byte = span_byte(text, start, length, tlen -% 1);
+        let last: byte = text[tlen -% 1];
         let stem: u64 = tlen -% 1;
-        if eq_fold(last, (115) as byte) && span_prefix_eq(text, start, stem, token_apple(), 5) && stem == 5 {
+        if eq_fold(last, (115) as byte) && span_eq(text[0..stem], token_apple(), 5) && stem == 5 {
             return object_apple();
         }
-        if eq_fold(last, (115) as byte) && span_prefix_eq(text, start, stem, token_orange(), 6) && stem == 6 {
+        if eq_fold(last, (115) as byte) && span_eq(text[0..stem], token_orange(), 6) && stem == 6 {
             return object_orange();
         }
     }
@@ -250,11 +233,11 @@ fn classify_object(text: [byte; up_to 64], start: u64, length: u64) -> (result: 
 // Native adapter compatibility is a semantic decision, not a host string
 // helper. Known codes accept their singular/plural spellings; unknown code
 // 0 accepts any bounded spelling and the host preserves it as data.
-fn object_spelling_matches(text: [byte; up_to 64], start: u64, length: u64, code: i64) -> (result: bool) {
+fn object_spelling_matches(text: [byte; up_to 64], code: i64) -> (result: bool) {
     if code == object_unknown() {
-        return length > 0 && length <= 16;
+        return text.len > 0 && text.len <= 16;
     }
-    return classify_object(text, start, length) == code;
+    return classify_object(text) == code;
 }
 
 fn number_word_one() -> (result: [byte; 8]) {
@@ -301,58 +284,57 @@ fn number_word_zero() -> (result: [byte; 8]) {
     return [(122) as byte, (101) as byte, (114) as byte, (111) as byte, (0) as byte, (0) as byte, (0) as byte, (0) as byte];
 }
 
-fn classify_word_number(text: [byte; up_to 64], start: u64, length: u64) -> (result: NumParse) {
-    if span_eq(text, start, length, number_word_zero(), 4) {
+fn classify_word_number(text: [byte; up_to 64]) -> (result: NumParse) {
+    if span_eq(text, number_word_zero(), 4) {
         return NumParse { value: 0, ok: true };
     }
-    if span_eq(text, start, length, number_word_one(), 3) {
+    if span_eq(text, number_word_one(), 3) {
         return NumParse { value: 1, ok: true };
     }
-    if span_eq(text, start, length, number_word_two(), 3) {
+    if span_eq(text, number_word_two(), 3) {
         return NumParse { value: 2, ok: true };
     }
-    if span_eq(text, start, length, number_word_three(), 5) {
+    if span_eq(text, number_word_three(), 5) {
         return NumParse { value: 3, ok: true };
     }
-    if span_eq(text, start, length, number_word_four(), 4) {
+    if span_eq(text, number_word_four(), 4) {
         return NumParse { value: 4, ok: true };
     }
-    if span_eq(text, start, length, number_word_five(), 4) {
+    if span_eq(text, number_word_five(), 4) {
         return NumParse { value: 5, ok: true };
     }
-    if span_eq(text, start, length, number_word_six(), 3) {
+    if span_eq(text, number_word_six(), 3) {
         return NumParse { value: 6, ok: true };
     }
-    if span_eq(text, start, length, number_word_seven(), 5) {
+    if span_eq(text, number_word_seven(), 5) {
         return NumParse { value: 7, ok: true };
     }
-    if span_eq(text, start, length, number_word_eight(), 5) {
+    if span_eq(text, number_word_eight(), 5) {
         return NumParse { value: 8, ok: true };
     }
-    if span_eq(text, start, length, number_word_nine(), 4) {
+    if span_eq(text, number_word_nine(), 4) {
         return NumParse { value: 9, ok: true };
     }
-    if span_eq(text, start, length, number_word_ten(), 3) {
+    if span_eq(text, number_word_ten(), 3) {
         return NumParse { value: 10, ok: true };
     }
-    return classify_digits(text, start, length);
+    return classify_digits(text);
 }
 
 // Decimal digits, 1..=3 chars, value 0..=999. Longer digit runs are not
 // silently truncated: they report not-ok so the caller can fail closed.
-fn classify_digits(text: [byte; up_to 64], start: u64, length: u64) -> (result: NumParse) {
-    let tlen: u64 = select(length <= text.len, length, text.len);
+fn classify_digits(text: [byte; up_to 64]) -> (result: NumParse) {
+    let tlen: u64 = text.len;
     if tlen == 0 || tlen > 3 {
         return NumParse { value: 0, ok: false };
     }
     iterate i over text carrying acc: NumParse = NumParse { value: 0, ok: true } {
-        let live: bool = i < tlen;
-        let current: byte = span_byte(text, start, length, i);
+        let current: byte = text[i];
         let digit: bool = is_digit(current);
         let magnitude: i64 = select(digit, (current as i64) - 48, 0);
         next acc = NumParse {
-            value: select(live, acc.value *% 10 +% magnitude, acc.value),
-            ok: acc.ok && select(live, digit, true)
+            value: acc.value *% 10 +% magnitude,
+            ok: acc.ok && digit
         };
     }
     return acc;
@@ -361,18 +343,18 @@ fn classify_digits(text: [byte; up_to 64], start: u64, length: u64) -> (result: 
 // Entity words are capitalized ASCII or carry high bytes (UTF-8
 // pass-through: the host validates UTF-8 before MNCS ever sees the span,
 // because scalar UTF-8 semantics do not exist in the language).
-fn is_entity_word(text: [byte; up_to 64], start: u64, length: u64) -> (result: bool) {
-    let tlen: u64 = select(length <= text.len, length, text.len);
+fn is_entity_word(text: [byte; up_to 64]) -> (result: bool) {
+    let tlen: u64 = text.len;
     if tlen == 0 || tlen > 16 {
         return false;
     }
-    let first: byte = span_byte(text, start, length, 0);
+    let first: byte = text[0];
     if bool_not(is_upper(first) || (first as i64) >= 128) {
         return false;
     }
     iterate i over text carrying tail: bool = true {
-        let live: bool = i < tlen && i > 0;
-        let current: byte = span_byte(text, start, length, i);
+        let live: bool = i > 0;
+        let current: byte = text[i];
         let keep: bool = is_alpha(current) || (current as i64) >= 128;
         next tail = tail && select(live, keep, true);
     }
@@ -381,15 +363,14 @@ fn is_entity_word(text: [byte; up_to 64], start: u64, length: u64) -> (result: b
 
 // Lowercase ASCII alphabetic spans that matched nothing else: unknown
 // object candidates whose spelling the host must preserve explicitly.
-fn is_candidate_word(text: [byte; up_to 64], start: u64, length: u64) -> (result: bool) {
-    let tlen: u64 = select(length <= text.len, length, text.len);
+fn is_candidate_word(text: [byte; up_to 64]) -> (result: bool) {
+    let tlen: u64 = text.len;
     if tlen == 0 || tlen > 16 {
         return false;
     }
     iterate i over text carrying ok: bool = true {
-        let live: bool = i < tlen;
-        let current: byte = span_byte(text, start, length, i);
-        next ok = ok && select(live, is_lower(current), true);
+        let current: byte = text[i];
+        next ok = ok && is_lower(current);
     }
     return ok;
 }
@@ -397,27 +378,27 @@ fn is_candidate_word(text: [byte; up_to 64], start: u64, length: u64) -> (result
 // Total word classification. Keyword checks come before the entity check
 // so a capitalized verb ("Gave") still reads as a verb; entity case is
 // exact because entity identity is spelling-exact downstream.
-fn classify_word(text: [byte; up_to 64], start: u64, length: u64) -> (result: i64) {
-    if is_give_verb(text, start, length) {
+fn classify_word(text: [byte; up_to 64]) -> (result: i64) {
+    if is_give_verb(text) {
         return class_verb_active();
     }
-    if is_receive_verb(text, start, length) {
+    if is_receive_verb(text) {
         return class_verb_passive();
     }
-    if is_from_word(text, start, length) {
+    if is_from_word(text) {
         return class_from();
     }
-    let digits: NumParse = classify_word_number(text, start, length);
+    let digits: NumParse = classify_word_number(text);
     if digits.ok {
         return class_number();
     }
-    if classify_object(text, start, length) != object_unknown() {
+    if classify_object(text) != object_unknown() {
         return class_object();
     }
-    if is_entity_word(text, start, length) {
+    if is_entity_word(text) {
         return class_entity();
     }
-    if is_candidate_word(text, start, length) {
+    if is_candidate_word(text) {
         return class_candidate();
     }
     return class_other();

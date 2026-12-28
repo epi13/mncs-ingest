@@ -27,11 +27,11 @@ fn ingest_parse(text: [byte; up_to 64], length: u64) -> (result: parse.TransferP
 // Structured/native path: classify the event spelling; the host passes
 // one word with start 0 through the same span-based tables.
 fn ingest_classify_event(word: [byte; up_to 64], length: u64) -> (result: i64) {
-    return vocab.classify_event(word, 0, length);
+    return vocab.classify_event(vocab.word_view(word, 0, length));
 }
 
 fn ingest_classify_object(word: [byte; up_to 64], length: u64) -> (result: i64) {
-    return vocab.classify_object(word, 0, length);
+    return vocab.classify_object(vocab.word_view(word, 0, length));
 }
 
 fn ingest_object_status(object_code: i64) -> (result: i64) {
@@ -39,7 +39,7 @@ fn ingest_object_status(object_code: i64) -> (result: i64) {
 }
 
 fn ingest_object_spelling_matches(word: [byte; up_to 64], length: u64, object_code: i64) -> (result: i64) {
-    return select(vocab.object_spelling_matches(word, 0, length, object_code), 1, 0);
+    return select(vocab.object_spelling_matches(vocab.word_view(word, 0, length), object_code), 1, 0);
 }
 
 fn ingest_canonical_status(object_code: i64, quantity_present: bool) -> (result: i64) {

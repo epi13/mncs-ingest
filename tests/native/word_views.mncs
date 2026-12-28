@@ -1,0 +1,28 @@
+mncs 0.19;
+module mncs.ingest.tests.word_views;
+
+use mncs.test.assertions;
+use mncs.test.suite;
+use mncs.ingest.vocab as vocab;
+
+test nonzero_word_offsets_and_nested_plural() -> (result: TestResult) {
+    // xApPleSy999z
+    let sentence: [byte; up_to 64] = [120,65,112,80,108,101,83,121,57,57,57,122];
+    let word: [byte; up_to 64] = vocab.word_view(sentence, 1, 6);
+    let n: vocab.NumParse = vocab.classify_digits(vocab.word_view(sentence, 8, 3));
+    return from_assertion(equals_bool(true,
+        vocab.classify_object(word) == vocab.object_apple()
+        && vocab.classify_object(vocab.word_view(sentence, 1, 7)) == vocab.object_unknown()
+        && n.ok && n.value == 999, 80901));
+}
+
+test empty_and_wrapped_words_are_not_matches() -> (result: TestResult) {
+    let text: [byte; up_to 64] = [103,97,118,101];
+    let empty: [byte; up_to 64] = vocab.word_view(text, 4, 0);
+    let oversized: [byte; up_to 64] = vocab.word_view(text, 0, 5);
+    let wrap: [byte; up_to 64] = vocab.word_view(text, 18446744073709551615, 5);
+    return from_assertion(equals_bool(true,
+        empty.len == 0 && oversized.len == 0 && wrap.len == 0
+        && vocab.first_byte(empty) == 0 && !vocab.is_give_verb(wrap)
+        && vocab.is_give_verb(vocab.word_view(text, 0, 4)), 80902));
+}
