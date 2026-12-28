@@ -1,102 +1,117 @@
-name: CI
-
+name: Native ingest
 on:
   push:
-    branches: [main]
+    branches: [main, 'native/phase1-ingest-*']
   pull_request:
+    branches: [main]
   workflow_dispatch:
-
 permissions:
   contents: read
-
-concurrency:
-  group: ingest-ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  native-gen10:
-    name: Pure Gen-10 MNCS Ingest Verification
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      MNCS_NATIVE_APPLICATION_CACHE_DIR: ${{ github.workspace }}/compiler-cache
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
+          path: mncs-ingest
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+        with:
+          repository: epi13/mncs-stdlib
+          ref: f04c01fb8b7729b1fd00b4419b462c411f2c4413
+          path: mncs-stdlib
+          sparse-checkout: library
+          persist-credentials: false
+      - uses: actions/checkout@v6
         with:
           repository: epi13/mncs-language
           ref: f06513c35583ab74258b360ca4a903d9b487f14f
-          path: deps/language
+          path: bootstrap
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
-          repository: epi13/mncs-stdlib
-          ref: 90eaa0c5a94355ab7f3ecaf46c0f93c79d62e4b0
-          path: deps/stdlib
+          repository: epi13/mncs-compiler
+          ref: 9ccfdb1917e0ae05fdb7394cf05e5e25cd3d6bf4
+          path: compiler
+          sparse-checkout: bootstrap/gen10
           persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: epi13/mncs-platform
-          ref: 88eb5e0a4eff993bc3155d1f0c5c8b3521c85a91
-          path: deps/platform
-          persist-credentials: false
-      - uses: actions/checkout@v4
+      - name: Apply Compiler updates including drive-letter library resolution
+        working-directory: bootstrap
+        shell: bash
+        run: |
+          for patch in windows-publication owned-admission paged-observation application-stdin static-proofs native-call-files native-cache-lock inventory-closure test-receipt; do
+            git apply --cached "../compiler/bootstrap/gen10/$patch.patch"
+          done
+          git checkout-index -f -a
+      - uses: actions/checkout@v6
         with:
           repository: epi13/mncs-test
-          ref: 312bb983067d60b160424fe5397e9a53b917dad5
-          path: deps/test
+          ref: 201ebfdb0b837125c7ed582daba7f9ea0a3999f6
+          path: mncs-test
+          sparse-checkout: native
           persist-credentials: false
-      - name: Verify zero tracked Rust, Python, or shell host files
+      - uses: actions/checkout@v6
+        with:
+          repository: epi13/mncs-platform
+          ref: 13425a6dbfd361b92ba5eeb639122d753870c476
+          path: mncs-platform
+          sparse-checkout: src
+          persist-credentials: false
+      - name: Build Gen-10
+        working-directory: bootstrap
+        run: cargo build --locked --release -p mncs-cli
+      - name: Verify native ingest
+        shell: bash
+        working-directory: mncs-ingest
         run: |
-          set -euo pipefail
+          cli=../bootstrap/target/release/mncs
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            ln -s mncs ../bootstrap/target/release/mncs-gen10
+            export PATH="$PWD/../bootstrap/target/release:$PATH"
+            runner=()
+          else
+            runner=("$cli" run-launcher)
+          fi
           test -z "$(git ls-files '*.rs' '*.py' '*.sh')"
-      - name: Build native MNCS CLI
-        run: cargo build --locked --manifest-path deps/language/Cargo.toml -p mncs-cli
-      - name: Run all native MNCS Ingest test suites
-        run: |
-          set -euo pipefail
-          cli="$PWD/deps/language/target/debug/mncs"
-          root=$(mktemp -d)
-          libs=(
-            --library "$PWD/language"
-            --library "$PWD/deps/stdlib/library"
-            --library "$PWD/deps/test/native"
-          )
-          for suite in tests/native/*.mncs; do
-            echo "Running $suite ..."
-            "$cli" test "$suite" "${libs[@]}" --step-budget 128000000 --format json > "$root/res.json"
-            jq -e '.verdict=="PASS" and .summary.passed>0 and .summary.passed==.selection.available_test_count' "$root/res.json"
-          done
-      - name: Run live CLI byte-for-byte canonical parity and anti-stub checks
-        run: |
-          set -euo pipefail
-          cli="$PWD/deps/language/target/debug/mncs"
-          root=$(mktemp -d)
-          mkdir -p "$root/lib/mncs/platform" "$root/inputs"
-          cp deps/platform/src/platform/*.mncs "$root/lib/mncs/platform/"
-          tr -d '\n' < examples/transfer/text_active.txt > "$root/inputs/text_active.txt"
-          tr -d '\n' < examples/transfer/text_passive.txt > "$root/inputs/text_passive.txt"
-          cp examples/transfer/event.json "$root/inputs/event.json"
-          cp examples/transfer/native.json "$root/inputs/native.json"
-          run_ing() {
-            "$cli" run-app apps/mncs-ingest-cli.json \
-              --library "$PWD/language" \
-              --library "$root/lib" \
-              --library "$PWD/deps/stdlib/library" \
-              --step-budget 80000000 \
-              --grant-fs "fs_root=$root/inputs" \
-              -- "$@"
-          }
-          run_ing canonical text text_active.txt > "$root/a.txt"
-          run_ing canonical text text_passive.txt > "$root/p.txt"
-          run_ing canonical structured event.json > "$root/s.txt"
-          run_ing canonical native native.json > "$root/n.txt"
-          cmp examples/transfer/canonical.txt "$root/a.txt"
-          cmp examples/transfer/canonical.txt "$root/p.txt"
-          cmp examples/transfer/canonical.txt "$root/s.txt"
-          cmp examples/transfer/canonical.txt "$root/n.txt"
-          printf 'Elena gave Marcus 9 oranges.' > "$root/inputs/u1.txt"
-          printf 'Marcus received nine oranges from Elena.' > "$root/inputs/u2.txt"
-          run_ing compare text u1.txt text u2.txt | jq -e '.semantic_equal==true and .provenance_equal==false'
-          run_ing handoff text u1.txt accept | jq -e '.accepted==true and .wire_valid==true'
-          if run_ing handoff text u1.txt reject; then exit 1; else test "$?" = 1; fi
+          mkdir -p target/receipts
+          if "${runner[@]}" bin/mncs-ingest unknown; then exit 1; fi
+          while read -ra cmd; do
+            echo "${cmd[1]}"
+            "${runner[@]}" "${cmd[@]}" </dev/null > "target/receipts/${cmd[1]}.json"
+          done < <(jq -r '.contracts.tests[].command.argv|@tsv' .mncs/project.json | tr -d '\r')
+          jq -se 'length==5 and ([.[].summary.passed]|add)==7 and all(.[]; .verdict=="PASS" and .execution.fallback==false and .execution.host_subprocesses==0 and .summary.passed==.selection.available_test_count)' target/receipts/*-tests.json
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            root="$PWD/target/parity"
+            mkdir -p "$root/inputs"
+            tr -d '\n' < examples/transfer/text_active.txt > "$root/inputs/text_active.txt"
+            tr -d '\n' < examples/transfer/text_passive.txt > "$root/inputs/text_passive.txt"
+            cp examples/transfer/event.json "$root/inputs/event.json"
+            cp examples/transfer/native.json "$root/inputs/native.json"
+            run_ing() { bin/mncs-ingest cli --step-budget 80000000 --grant-fs "fs_root=$root/inputs" -- "$@"; }
+            run_ing canonical text text_active.txt > "$root/a.txt"
+            run_ing canonical text text_passive.txt > "$root/p.txt"
+            run_ing canonical structured event.json > "$root/s.txt"
+            run_ing canonical native native.json > "$root/n.txt"
+            cmp examples/transfer/canonical.txt "$root/a.txt"
+            cmp examples/transfer/canonical.txt "$root/p.txt"
+            cmp examples/transfer/canonical.txt "$root/s.txt"
+            cmp examples/transfer/canonical.txt "$root/n.txt"
+            printf 'Elena gave Marcus 9 oranges.' > "$root/inputs/u1.txt"
+            printf 'Marcus received nine oranges from Elena.' > "$root/inputs/u2.txt"
+            run_ing compare text u1.txt text u2.txt | jq -e '.semantic_equal==true and .provenance_equal==false'
+            run_ing handoff text u1.txt accept | jq -e '.accepted==true and .wire_valid==true'
+            if run_ing handoff text u1.txt reject; then exit 1; else test "$?" = 1; fi
+          fi
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: ingest-${{ matrix.os }}
+          path: mncs-ingest/target/receipts/*.json
+          if-no-files-found: error

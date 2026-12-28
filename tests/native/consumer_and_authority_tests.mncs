@@ -8,6 +8,7 @@ use mncs.ingest.ir.v1 as ir;
 use mncs.ingest.adapters.v1 as ad;
 use mncs.ingest.consumer.v1 as cons;
 use mncs.ingest.frame as frame;
+use mncs.ingest.handoff as ho;
 
 test typed_consumer_handoff_and_authority_invariants() -> (result: TestResult) {
     let frag: ir.Fragment = ad.ingest_text([
@@ -48,4 +49,16 @@ test typed_consumer_handoff_and_authority_invariants() -> (result: TestResult) {
             && is_ord == 1 && sorted[0] == 1 && sorted[3] == 4,
         80401
     ));
+}
+
+test typed_handoff_preserves_limits_and_identities() -> (result: TestResult) {
+    let wire: [byte; 164] = ho.encode_fields(1, 2, ho.canonical_status(1, false),
+        3, [11; 32], [22; 32], [33; 32], [44; 32]);
+    return from_assertion(equals_bool(true,
+        ho.canonical_status(2, true) == 0 && ho.canonical_status(0, true) == 2
+        && ho.canonical_status(9, true) == 3 && ho.validate(wire[0..164]) == 0
+        && ho.validate(wire[0..163]) == 1 && wire[27] == 1 && wire[35] == 3
+        && wire[36] == 11 && wire[67] == 11 && wire[68] == 22 && wire[99] == 22
+        && wire[100] == 33 && wire[131] == 33 && wire[132] == 44 && wire[163] == 44,
+        80402));
 }

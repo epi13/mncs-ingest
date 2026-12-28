@@ -15,7 +15,7 @@
       "contract_identity": "mncs.pressure-registry/1",
       "contract_revision": "1",
       "consumer_identity": "mncs-ingest:pressure-input",
-      "evidence": "src/adapters/structured.rs",
+      "evidence": "language/mncs/ingest/adapters.mncs",
       "verification": {
         "check_identity": "mncs-ingest:pressure-registry-input",
         "executor": "mncs-ingest",
